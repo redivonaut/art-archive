@@ -294,11 +294,33 @@ function readBody(req, limit = 4 * 1024 * 1024) {
   });
 }
 
-async function readJsonBody(req) {
-  const raw = await readBody(req);
+async function readJsonBody(req, limit = 4 * 1024 * 1024) {
+  const raw = await readBody(req, limit);
   if (!raw.length) return {};
   try { return JSON.parse(raw.toString('utf8')); }
   catch { throw Object.assign(new Error('Invalid JSON body'), { code: 'BAD_JSON' }); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Metadata export helpers                                             */
+/* ------------------------------------------------------------------ */
+
+const CSV_COLUMNS = [
+  'id', 'filename', 'path', 'title', 'fandom', 'artist', 'tags', 'rating',
+  'favorite', 'contentRating', 'date', 'addedAt', 'size', 'width', 'height',
+  'mime', 'kind', 'sourceUrl', 'sourceHandle', 'sourceAuthor', 'sourceText',
+  'note', 'collectionIds',
+];
+
+function csvCell(value) {
+  const s = Array.isArray(value) ? value.join('; ') : String(value ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function itemsToCsv() {
+  const lines = [CSV_COLUMNS.join(',')];
+  for (const item of items) lines.push(CSV_COLUMNS.map((col) => csvCell(item[col])).join(','));
+  return lines.join('\r\n');
 }
 
 function safeSegment(input, fallback = '') {
@@ -1743,6 +1765,187 @@ async function handleApi(req, res, parsed) {
     const full = path.join(BACKUP_DIR, name);
     if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Backup not found' });
     return sendDownload(res, full, name);
+  }
+
+  /* Metadata export — JSON snapshot or flat CSV for spreadsheets */
+  if (pathname === '/api/export' && method === 'GET') {
+    const format = (parsed.searchParams.get('format') || 'json').toLowerCase();
+    const stamp = fileStamp();
+    if (format === 'csv') {
+      const csv = itemsToCsv();
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="art-archive-items-${stamp}.csv"`,
+        'Content-Length': Buffer.byteLength(csv),
+        'Cache-Control': 'no-store',
+      });
+      return res.end(csv);
+    }
+    const payload = JSON.stringify({
+      app: 'art-archive', version: 1, exportedAt: new Date().toISOString(),
+      items, collections, wiki,
+    }, null, 2);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="art-archive-metadata-${stamp}.json"`,
+      'Content-Length': Buffer.byteLength(payload),
+      'Cache-Control': 'no-store',
+    });
+    return res.end(payload);
+  }
+
+  /* Metadata import — merges an exported JSON file into the archive.
+     Files on disk are never touched; matching ids get their metadata
+     refreshed, unknown ids are adopted when their file still exists. */
+  if (pathname === '/api/import-metadata' && method === 'POST') {
+    const body = await readJsonBody(req, 64 * 1024 * 1024);
+    const incomingItems = Array.isArray(body.items) ? body.items : (Array.isArray(body) ? body : []);
+    const incomingCollections = Array.isArray(body.collections) ? body.collections : [];
+    const incomingWiki = Array.isArray(body.wiki) ? body.wiki : [];
+    if (!incomingItems.length && !incomingCollections.length && !incomingWiki.length) {
+      return sendJson(res, 400, { error: 'No items, collections or wiki entries found in the file' });
+    }
+    const root = resolveArchiveRoot();
+    const now = new Date().toISOString();
+    let itemsAdded = 0; let itemsUpdated = 0; let itemsSkipped = 0;
+    let collectionsAdded = 0; let collectionsUpdated = 0;
+    let wikiAdded = 0; let wikiUpdated = 0;
+    const adopted = [];
+
+    for (const incoming of incomingCollections) {
+      const name = String(incoming?.name || '').trim().slice(0, 100);
+      if (!name) continue;
+      const existing = incoming.id ? collections.find((c) => c.id === incoming.id) : null;
+      if (existing) {
+        existing.name = name;
+        existing.description = String(incoming.description || '').slice(0, 400);
+        collectionsUpdated += 1;
+      } else {
+        collections.push({
+          id: String(incoming.id || '') || crypto.randomUUID(),
+          name,
+          description: String(incoming.description || '').slice(0, 400),
+          createdAt: incoming.createdAt || now,
+        });
+        collectionsAdded += 1;
+      }
+    }
+
+    for (const incoming of incomingWiki) {
+      const name = String(incoming?.name || '').trim().slice(0, 120);
+      if (!name) continue;
+      const aliases = [];
+      for (const alias of Array.isArray(incoming.aliases) ? incoming.aliases : []) {
+        const value = String(alias ?? '').trim().replace(/^@/, '').slice(0, 80);
+        if (value && wikiKey(value) !== wikiKey(name) &&
+            !aliases.some((a) => wikiKey(a) === wikiKey(value))) aliases.push(value);
+      }
+      const links = [];
+      for (const link of Array.isArray(incoming.links) ? incoming.links : []) {
+        const url = String(link?.url ?? '').trim().slice(0, 500);
+        if (/^https?:\/\//i.test(url) && !links.some((l) => l.url === url)) {
+          links.push({ url, label: String(link?.label ?? '').trim().slice(0, 80) });
+        }
+      }
+      const existing = findWiki(name);
+      if (existing) {
+        let changed = false;
+        for (const alias of aliases) {
+          existing.aliases = existing.aliases || [];
+          if (!existing.aliases.some((a) => wikiKey(a) === wikiKey(alias))) {
+            existing.aliases.push(alias); changed = true;
+          }
+        }
+        for (const link of links) {
+          existing.links = existing.links || [];
+          if (!existing.links.some((l) => l.url === link.url)) {
+            existing.links.push(link); changed = true;
+          }
+        }
+        const notes = String(incoming.notes || '').slice(0, 4000);
+        if (notes && notes !== existing.notes) { existing.notes = notes; changed = true; }
+        if (changed) { existing.updatedAt = now; wikiUpdated += 1; }
+      } else {
+        wiki.push({
+          id: String(incoming.id || '') || crypto.randomUUID(),
+          name,
+          type: WIKI_TYPES.has(incoming.type) ? incoming.type : 'general',
+          aliases, links,
+          notes: String(incoming.notes || '').slice(0, 4000),
+          auto: false, image: '', imageSource: '', avatarUrl: '',
+          createdAt: incoming.createdAt || now, updatedAt: now,
+        });
+        wikiAdded += 1;
+      }
+    }
+
+    for (const incoming of incomingItems) {
+      if (!incoming || typeof incoming !== 'object') { itemsSkipped += 1; continue; }
+      const existing = (incoming.id && items.find((i) => i.id === incoming.id)) ||
+        (incoming.path && items.find((i) => i.path === incoming.path)) || null;
+      if (existing) {
+        const merged = { ...existing };
+        for (const key of ['title', 'fandom', 'artist', 'rating', 'favorite', 'note',
+          'date', 'contentRating', 'sourceUrl', 'sourceHandle', 'sourceAuthor', 'sourceText']) {
+          if (incoming[key] !== undefined) merged[key] = incoming[key];
+        }
+        if (incoming.tags !== undefined) merged.tags = incoming.tags;
+        const before = JSON.stringify(existing);
+        Object.assign(existing, normalizeMeta(merged));
+        if (incoming.collectionIds !== undefined) {
+          existing.collectionIds = (Array.isArray(incoming.collectionIds) ? incoming.collectionIds : [])
+            .filter((cid) => collections.some((c) => c.id === cid));
+        }
+        if (JSON.stringify(existing) !== before) itemsUpdated += 1;
+        continue;
+      }
+      // Adopt a file that is already on disk but not tracked yet.
+      const stored = String(incoming.path || '').trim();
+      let full = '';
+      try { full = stored ? fromStoredPath(root, stored) : ''; } catch { full = ''; }
+      const stat = full ? await fsp.stat(full).catch(() => null) : null;
+      if (!stat || !stat.isFile()) { itemsSkipped += 1; continue; }
+      if (items.some((i) => i.path === toStoredPath(root, full))) { itemsSkipped += 1; continue; }
+      const ext = path.extname(full).toLowerCase();
+      const isVideo = VIDEO_EXT.has(ext);
+      const dims = isVideo ? null
+        : ((Number(incoming.width) > 0 && Number(incoming.height) > 0)
+            ? { width: Number(incoming.width), height: Number(incoming.height) }
+            : imageDimensions(full));
+      const record = {
+        id: String(incoming.id || '') || crypto.randomUUID(),
+        filename: safeSegment(path.basename(full), 'untitled') || 'untitled',
+        path: toStoredPath(root, full),
+        mime: MIME[ext] || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        kind: isVideo ? 'video' : 'image',
+        size: stat.size,
+        width: dims ? dims.width : 0,
+        height: dims ? dims.height : 0,
+        hash: String(incoming.hash || ''),
+        sourcePath: String(incoming.sourcePath || ''),
+        sourceUrl: String(incoming.sourceUrl || ''),
+        sourceHandle: String(incoming.sourceHandle || ''),
+        sourceAuthor: String(incoming.sourceAuthor || ''),
+        sourceText: String(incoming.sourceText || ''),
+        collectionIds: (Array.isArray(incoming.collectionIds) ? incoming.collectionIds : [])
+          .filter((cid) => collections.some((c) => c.id === cid)),
+        addedAt: incoming.addedAt || now,
+        ...normalizeMeta(incoming),
+        date: normalizeDate(incoming.date) || now,
+      };
+      items.unshift(record);
+      adopted.push(record);
+      itemsAdded += 1;
+    }
+
+    if (itemsAdded || itemsUpdated || collectionsAdded || collectionsUpdated || wikiAdded || wikiUpdated) {
+      await saveData();
+    }
+    if (adopted.length) queueThumbs(adopted);
+    return sendJson(res, 200, {
+      ok: true, itemsAdded, itemsUpdated, itemsSkipped,
+      collectionsAdded, collectionsUpdated, wikiAdded, wikiUpdated,
+    });
   }
 
   if (pathname === '/api/reveal' && method === 'POST') {

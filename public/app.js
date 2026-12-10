@@ -1266,6 +1266,10 @@ function openSettingsModal() {
         <button class="btn" id="collectionManagerBtn">◆ Collections</button>
         <button class="btn" id="reorganizeBtn">↻ Reorganize files</button>
         <a class="btn" href="/api/backup" download>⬇ Download backup</a>
+        <a class="btn" href="/api/export?format=json" download>⬇ Export JSON</a>
+        <a class="btn" href="/api/export?format=csv" download>⬇ Export CSV</a>
+        <button class="btn" id="importMetaBtn">⬆ Import metadata</button>
+        <input type="file" id="importMetaFile" accept=".json,application/json" style="display:none">
       </div>
       <div class="field-hint" id="backupLine" style="margin-top:8px"></div>
     </div>
@@ -1302,6 +1306,26 @@ function openSettingsModal() {
       const result = await api('/api/reorganize', { method: 'POST' });
       toast(`Moved ${result.moved} files`, 'success'); await load();
     } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#importMetaBtn').addEventListener('click', () => $('#importMetaFile').click());
+  $('#importMetaFile').addEventListener('change', async () => {
+    const file = $('#importMetaFile').files[0];
+    if (!file) return;
+    if (!confirm('Merge metadata from this file? Matching items get their metadata refreshed, untracked files are adopted, and nothing on disk is moved or deleted.')) {
+      $('#importMetaFile').value = '';
+      return;
+    }
+    try {
+      const result = await api('/api/import-metadata', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: await file.text(),
+      });
+      toast(`Imported: ${result.itemsAdded} added, ${result.itemsUpdated} updated, ${result.itemsSkipped} skipped`, 'success');
+      closeModal();
+      await load();
+    } catch (error) { toast(error.message, 'error'); }
+    finally { $('#importMetaFile').value = ''; }
   });
 }
 
