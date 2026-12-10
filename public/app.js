@@ -84,6 +84,8 @@ function showModal(html, size = '') {
 function closeModal() {
   $('#modalRoot').innerHTML = '';
   state.acTag = null;
+  detailId = null;
+  detailGo = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -557,10 +559,14 @@ function applyAutocomplete(value) {
 /* Detail modal                                                        */
 /* ------------------------------------------------------------------ */
 
+let detailId = null;
+let detailGo = null;
+
 function openDetail(id) {
   const index = state.items.findIndex((item) => item.id === id);
   if (index === -1) return;
   const item = state.items[index];
+  detailId = id;
   const url = mediaUrl(item.path);
   const media = item.kind === 'video'
     ? `<video src="${esc(url)}" controls playsinline></video>`
@@ -704,6 +710,7 @@ function openDetail(id) {
   };
   $('#detailPrev').addEventListener('click', () => go(-1));
   $('#detailNext').addEventListener('click', () => go(1));
+  detailGo = go;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1205,6 +1212,15 @@ function openSearchHelp() {
         <code>"two words"</code><span>Search an exact phrase</span>
       </div>
       <div class="field-hint" style="margin-top:16px">Combine freely, e.g. <code>series:sailor_moon char:sailor_moon -rating:e</code>. Plain words search titles, notes, filenames and tags.</div>
+      <div class="detail-section-title" style="margin-top:20px">KEYBOARD</div>
+      <div class="syntax-grid">
+        <code>/</code><span>Jump to the search box</span>
+        <code>← / →</code><span>Previous / next item (detail view)</span>
+        <code>F</code><span>Toggle favorite (detail view)</span>
+        <code>E</code><span>Show the file in its folder (detail view)</span>
+        <code>Del</code><span>Delete the entry (detail view)</span>
+        <code>Esc</code><span>Close any dialog</span>
+      </div>
     </div>
     <div class="modal-foot"><button class="btn btn-primary" data-close>Got it</button></div>`, 'small');
 }
@@ -1394,6 +1410,55 @@ $('#folderImportBtn').addEventListener('click', () => openFolderImportModal());
 $('#linkImportBtn').addEventListener('click', openLinkImportModal);
 $('#openSettings').addEventListener('click', openSettingsModal);
 $('#mobileMenu').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
+async function toggleDetailFavorite() {
+  const box = $('#dFavorite');
+  if (!box || !detailId) return;
+  const next = !box.checked;
+  box.checked = next;
+  try {
+    await api('/api/favorite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: detailId, value: next }) });
+    const item = state.items.find((i) => i.id === detailId);
+    if (item) item.favorite = next;
+    if (state.stats) state.stats.favorites = Math.max(0, (state.stats.favorites || 0) + (next ? 1 : -1));
+    renderNav(); renderToolbar(); renderContent();
+    toast(next ? 'Added to favorites' : 'Removed from favorites', 'success');
+  } catch (error) {
+    box.checked = !next;
+    toast(error.message, 'error');
+  }
+}
+
+async function revealDetailItem() {
+  if (!detailId) return;
+  try {
+    await api('/api/reveal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: detailId }) });
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') { closeModal(); return; }
+  const target = event.target;
+  const typing = target instanceof HTMLElement
+    && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+  if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === '/') {
+    event.preventDefault();
+    const input = $('#searchInput');
+    input.focus();
+    input.select();
+    return;
+  }
+  if (!detailGo || !detailId) return;
+  if (event.key === 'ArrowLeft') { event.preventDefault(); detailGo(-1); return; }
+  if (event.key === 'ArrowRight') { event.preventDefault(); detailGo(1); return; }
+  const key = event.key.toLowerCase();
+  if (key === 'f') { toggleDetailFavorite(); return; }
+  if (key === 'e') { revealDetailItem(); return; }
+  if (event.key === 'Delete') {
+    event.preventDefault();
+    const deleteBtn = $('#deleteBtn');
+    if (deleteBtn) deleteBtn.click();
+  }
+});
 
 load();
