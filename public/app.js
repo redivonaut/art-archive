@@ -626,6 +626,49 @@ function applyAutocomplete(value) {
 let detailId = null;
 let detailGo = null;
 
+/* Danbooru/Hydrus-style tag implications. Wiki pages can list "implications"
+   — tags that should be suggested whenever this page's tag is present on an
+   item. These are pure suggestions: we never auto-apply them, the user clicks.
+   Matching is loose (case/underscore/@ insensitive), same as the server's
+   wikiKey, so "Artist_Name", "artist name" and "@artist_name" all agree. */
+function wikiKeyLoose(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/^@/, '').replace(/\s+/g, '_');
+}
+
+function wikiEntryForKey(key) {
+  if (!key) return null;
+  return (state.wiki || []).find((entry) => wikiKeyLoose(entry.name) === key ||
+    (entry.aliases || []).some((alias) => wikiKeyLoose(alias) === key)) || null;
+}
+
+/* Returns [{ tag, via }] — tags implied by the item's current artist/fandom/
+   tags that the item does not already carry. `via` names the source tag. */
+function suggestTagsForItem(item) {
+  const present = new Set([item.artist, item.fandom, ...(item.tags || [])]
+    .map(wikiKeyLoose).filter(Boolean));
+  const suggestions = [];
+  const seen = new Set();
+  const sources = [
+    { value: item.artist, label: 'artist' },
+    { value: item.fandom, label: 'series' },
+    ...(item.tags || []).map((tag) => ({ value: tag, label: 'tag' })),
+  ];
+  for (const source of sources) {
+    const key = wikiKeyLoose(source.value);
+    // Sources already on the item are exactly the ones we expand; only empty
+    // keys and already-present implications are filtered out (below).
+    if (!key) continue;
+    const entry = wikiEntryForKey(key);
+    for (const imp of entry?.implications || []) {
+      const impKey = wikiKeyLoose(imp);
+      if (!impKey || present.has(impKey) || seen.has(impKey) || impKey === key) continue;
+      seen.add(impKey);
+      suggestions.push({ tag: String(imp).trim(), via: source.value });
+    }
+  }
+  return suggestions;
+}
+
 function openDetail(id) {
   const index = state.items.findIndex((item) => item.id === id);
   if (index === -1) return;
@@ -661,6 +704,7 @@ function openDetail(id) {
           <div class="field"><label for="dTags">Tags <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
             <input type="text" id="dTags" value="${esc((item.tags || []).join(', '))}" placeholder="character, ship, traditional"></div>
           <div class="card-tags" style="margin:-8px 0 14px">${tagChips(item.tags, 20)}</div>
+          <div id="suggestBox"></div>
           <div class="field"><label>Content rating</label>
             <div class="detail-rating" id="dContentRating">
               ${['safe', 'suggestive', 'explicit'].map((r) => `<button type="button" data-r="${r}" class="${r === contentRating ? 'on' : ''}">${r}</button>`).join('')}
@@ -705,6 +749,40 @@ function openDetail(id) {
     </div>`, 'wide');
 
   attachTagAutocomplete($('#dTags'));
+  /* Suggestion box: recomputed live from the form fields, driven by wiki
+     implication rules. Clicking a chip PATCHes just the tag list. */
+  const renderSuggestBox = () => {
+    const box = $('#suggestBox');
+    if (!box) return;
+    const draft = {
+      artist: $('#dArtist').value, fandom: $('#dFandom').value,
+      tags: $('#dTags').value.split(',').map((t) => t.trim()).filter(Boolean),
+    };
+    const suggestions = suggestTagsForItem(draft);
+    box.innerHTML = suggestions.length ? `
+      <div class="detail-section-title" style="margin-top:2px">SUGGESTED BY WIKI RULES</div>
+      <div class="card-tags" style="margin:-8px 0 14px">${suggestions.map((s) => `
+        <button type="button" class="tag-chip suggest" data-suggest-tag="${esc(s.tag)}" title="Suggested because of “${esc(s.via)}” — click to add">+ ${esc(s.tag)}</button>`).join('')}</div>` : '';
+    $$('[data-suggest-tag]', box).forEach((chip) => chip.addEventListener('click', async () => {
+      const tag = chip.dataset.suggestTag;
+      const current = $('#dTags').value.split(',').map((t) => t.trim()).filter(Boolean);
+      if (current.some((t) => t.toLowerCase() === tag.toLowerCase())) return;
+      const next = [...current, tag];
+      $('#dTags').value = next.join(', ');
+      try {
+        await api(`/api/items/${encodeURIComponent(id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tags: next }),
+        });
+        const live = state.items.find((i) => i.id === id);
+        if (live) live.tags = next;
+        renderSuggestBox();
+        toast(`Added “${tag}”`, 'success');
+      } catch (error) { toast(error.message, 'error'); }
+    }));
+  };
+  renderSuggestBox();
+  ['dArtist', 'dFandom', 'dTags'].forEach((fieldId) => $(`#${fieldId}`).addEventListener('input', renderSuggestBox));
   $('#dWikiBtn').addEventListener('click', () => openWikiByName($('#dArtist').value.trim(), 'artist'));
   $$('#dRating button').forEach((b) => b.addEventListener('click', () => {
     const value = Number(b.dataset.star);
@@ -1181,6 +1259,9 @@ async function openWiki(id = null, draft = null) {
       </div>
       <div class="field"><label for="wAliases">Other names / handles <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
         <input type="text" id="wAliases" value="${esc((entry.aliases || []).join(', '))}" placeholder="@handle, alternate name"></div>
+      <div class="field"><label for="wImplications">Tag implications <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
+        <input type="text" id="wImplications" value="${esc((entry.implications || []).join(', '))}" placeholder="series name, related tag">
+        <div class="field-hint">When an item carries this tag, suggest these tags — never applied automatically.</div></div>
       <div class="field"><label for="wLinks">Links <span style="text-transform:none;font-weight:400">(one per line: URL | label)</span></label>
         <textarea id="wLinks" rows="2" placeholder="https://x.com/artist | Twitter/X">${esc((entry.links || []).map((link) => `${link.url}${link.label ? ` | ${link.label}` : ''}`).join('\n'))}</textarea></div>
       <div class="field"><label for="wNotes">Notes</label>
@@ -1230,6 +1311,7 @@ async function openWiki(id = null, draft = null) {
     const payload = {
       name: $('#wName').value.trim(), type: $('#wType').value,
       aliases: $('#wAliases').value.split(','), links: $('#wLinks').value,
+      implications: $('#wImplications').value.split(','),
       notes: $('#wNotes').value,
     };
     if (!payload.name) return toast('Enter a name', 'error');

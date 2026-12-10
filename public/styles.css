@@ -355,6 +355,9 @@ a.btn { color: inherit; text-decoration: none; }
 .tag-chip.copyright { color: #bda4ff; background: rgba(163,123,255,.1); border-color: rgba(163,123,255,.25); }
 .tag-chip.character { color: #7ee0b0; background: rgba(78,203,143,.1); border-color: rgba(78,203,143,.25); }
 .tag-chip.general { color: #8fc4ff; background: rgba(90,169,255,.1); border-color: rgba(90,169,255,.25); }
+.tag-chip.suggest { border-style: dashed; border-color: rgba(143,196,255,.4); color: #8fc4ff; }
+.tag-chip.suggest::before { display: none; }
+.tag-chip.suggest:hover { background: rgba(90,169,255,.18); }
 
 .select-box {
   position: absolute; top: 8px; left: 8px; z-index: 2;

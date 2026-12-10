@@ -363,6 +363,8 @@ function relativePathFor(meta, filename) {
   if (!parts.length) parts.push(tokens.fandom, 'file');
   const last = parts[parts.length - 1];
   if (!path.extname(last)) parts[parts.length - 1] = `${last || 'file'}.${tokens.ext}`;
+  // Stored archive paths always use forward slashes (see toStoredPath), so
+  // join with '/' to keep comparisons against item.path correct on Windows.
   return parts.join('/');
 }
 
@@ -591,7 +593,7 @@ function ensureWiki(name, type, extra = {}) {
     id: crypto.randomUUID(),
     name: canonical,
     type: WIKI_TYPES.has(type) ? type : 'general',
-    aliases: [], links: [], notes: '', auto: true,
+    aliases: [], links: [], implications: [], notes: '', auto: true,
     image: '', imageSource: '', avatarUrl: '',
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
@@ -649,6 +651,11 @@ function renameWikiReferences(oldName, newName) {
       delete config.tagCategories[tag];
       config.tagCategories[newName] = category;
       configDirty = true;
+    }
+  }
+  for (const entry of wiki) {
+    if (entry.implications) {
+      entry.implications = entry.implications.map((tag) => wikiKey(tag) === oldKey ? newName : tag);
     }
   }
 }
@@ -782,6 +789,9 @@ function applyWikiFields(entry, body) {
   const aliasInput = Array.isArray(body.aliases) ? body.aliases : String(body.aliases || '').split(/[\n,]/);
   entry.aliases = [...new Set(aliasInput.map((a) => String(a || '').trim().replace(/^@/, '').slice(0, 80))
     .filter(Boolean))].filter((a) => wikiKey(a) !== wikiKey(entry.name)).slice(0, 30);
+  const impInput = Array.isArray(body.implications) ? body.implications : String(body.implications || '').split(/[\n,]/);
+  entry.implications = [...new Set(impInput.map((t) => String(t || '').trim().slice(0, 80))
+    .filter(Boolean))].filter((t) => wikiKey(t) !== wikiKey(entry.name)).slice(0, 30);
   const linkInput = Array.isArray(body.links) ? body.links : String(body.links || '').split('\n');
   entry.links = linkInput.map((line) => {
     if (line && typeof line === 'object') return { url: String(line.url || '').trim(), label: String(line.label || '').trim() };
@@ -1732,7 +1742,7 @@ async function handleApi(req, res, parsed) {
     const entry = {
       id: crypto.randomUUID(), name,
       type: WIKI_TYPES.has(body.type) ? body.type : 'general',
-      aliases: [], links: [], notes: '', auto: false,
+      aliases: [], links: [], implications: [], notes: '', auto: false,
       image: '', imageSource: '', avatarUrl: '',
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     };
@@ -2117,6 +2127,12 @@ async function handleApi(req, res, parsed) {
           links.push({ url, label: String(link?.label ?? '').trim().slice(0, 80) });
         }
       }
+      const implications = [];
+      for (const imp of Array.isArray(incoming.implications) ? incoming.implications : []) {
+        const value = String(imp ?? '').trim().slice(0, 80);
+        if (value && wikiKey(value) !== wikiKey(name) &&
+            !implications.some((t) => wikiKey(t) === wikiKey(value))) implications.push(value);
+      }
       const existing = findWiki(name);
       if (existing) {
         let changed = false;
@@ -2132,6 +2148,12 @@ async function handleApi(req, res, parsed) {
             existing.links.push(link); changed = true;
           }
         }
+        for (const imp of implications) {
+          existing.implications = existing.implications || [];
+          if (!existing.implications.some((t) => wikiKey(t) === wikiKey(imp))) {
+            existing.implications.push(imp); changed = true;
+          }
+        }
         const notes = String(incoming.notes || '').slice(0, 4000);
         if (notes && notes !== existing.notes) { existing.notes = notes; changed = true; }
         if (changed) { existing.updatedAt = now; wikiUpdated += 1; }
@@ -2141,6 +2163,7 @@ async function handleApi(req, res, parsed) {
           name,
           type: WIKI_TYPES.has(incoming.type) ? incoming.type : 'general',
           aliases, links,
+          implications: implications.slice(0, 30),
           notes: String(incoming.notes || '').slice(0, 4000),
           auto: false, image: '', imageSource: '', avatarUrl: '',
           createdAt: incoming.createdAt || now, updatedAt: now,
