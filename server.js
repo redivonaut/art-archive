@@ -2644,6 +2644,132 @@ async function handleApi(req, res, parsed) {
   return sendJson(res, 404, { error: 'Unknown endpoint' });
 }
 
+/* ------------------------------------------------------------------ */
+/* Danbooru-compatible read-only API                                    */
+/* ------------------------------------------------------------------ */
+
+/* Endpoints (read-only — any other method on these paths -> 405 JSON):
+ *
+ *   GET /danbooru/v1/posts.json?tags=...&limit=...&page=...
+ *     Paginated post list, newest first (the dashboard's default sort).
+ *     `tags` is a space-separated Danbooru-style query fed into the
+ *     app's normal search pipeline (filterItems), so each token matches
+ *     case-insensitively against item title/tags/artist/fandom/filename
+ *     text and `-token` negates — slightly looser than Danbooru's
+ *     exact tag-set matching. `limit` defaults to 20 and is capped at
+ *     100; `page` is 1-based (a page past the end -> []). Unknown query
+ *     params are ignored; invalid limit/page -> 400 JSON.
+ *
+ *   GET /danbooru/v1/posts/:id.json
+ *     One post. `:id` is the public numeric id (see danbooruPostId).
+ *     Non-numeric -> 400, unknown -> 404. All errors use {"error": ...}
+ *     and no stack traces ever leak.
+ *
+ * Post JSON follows the Danbooru v1 shape: id, tags (space-separated),
+ * created_at (item.addedAt), rating (safe/suggestive/explicit -> s/q/e),
+ * score (always 0 — the archive has no community scoring), file
+ * {url,width,height,ext,size} plus a top-level file_url. file.url points
+ * at the app's own /media/<path> route and is relative, so clients
+ * resolve it against this server's origin. source comes from sourceUrl,
+ * is_favorited from the favorite flag, status is always "active", and
+ * change_seq is always 0 (the archive stores no revisions). The tag
+ * string carries no category info (as in Danbooru), so tags are ordered
+ * artist -> copyright -> character -> general. Items use UUIDs
+ * internally; Danbooru requires numeric ids, so the public id is a
+ * stable 48-bit SHA-256 hash of the item UUID (collisions are
+ * astronomically unlikely; lookups take the first match). Videos appear
+ * as posts too, with their real ext/size.
+ */
+
+const DANBOORU_RATINGS = { safe: 's', suggestive: 'q', explicit: 'e' };
+const DANBOORU_TAG_ORDER = ['artist', 'copyright', 'character', 'general'];
+
+/** Stable numeric public id for an item (see section note above). */
+function danbooruPostId(item) {
+  const digest = crypto.createHash('sha256').update(String(item.id)).digest();
+  let value = 0;
+  for (let i = 0; i < 6; i += 1) value = value * 256 + digest[i];
+  return value;
+}
+
+/** Space-separated Danbooru tag string: categories ordered, deduped, spaces -> underscores. */
+function danbooruTagString(item, ctx) {
+  const seen = new Set();
+  const ordered = [];
+  const entries = [];
+  if (item.artist) entries.push([item.artist, 'artist']);
+  if (item.fandom) entries.push([item.fandom, 'copyright']);
+  for (const tag of item.tags || []) entries.push([tag, tagCategory(tag, ctx)]);
+  for (const category of DANBOORU_TAG_ORDER) {
+    for (const [tag, cat] of entries) {
+      if (cat !== category) continue;
+      const clean = String(tag || '').trim();
+      const key = wikiKey(clean);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      ordered.push(clean.replace(/\s+/g, '_'));
+    }
+  }
+  return ordered.join(' ');
+}
+
+function danbooruPost(item, ctx) {
+  const url = '/media/' + String(item.path || '').split('/').map(encodeURIComponent).join('/');
+  return {
+    id: danbooruPostId(item),
+    tags: danbooruTagString(item, ctx),
+    created_at: item.addedAt,
+    rating: DANBOORU_RATINGS[item.contentRating] || 's',
+    score: 0,
+    source: item.sourceUrl || '',
+    is_favorited: Boolean(item.favorite),
+    status: 'active',
+    change_seq: 0,
+    file_url: url,
+    file: {
+      url,
+      width: item.width || 0,
+      height: item.height || 0,
+      ext: path.extname(String(item.filename || '')).replace(/^\./, '').toLowerCase(),
+      size: item.size || 0,
+    },
+  };
+}
+
+function handleDanbooru(req, res, parsed) {
+  const singleMatch = parsed.pathname.match(/^\/danbooru\/v1\/posts\/([^/]+)\.json$/);
+  const isList = parsed.pathname === '/danbooru/v1/posts.json';
+  if (!isList && !singleMatch) return sendJson(res, 404, { error: 'Unknown endpoint' });
+  if (req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    return sendJson(res, 405, { error: 'Method not allowed' });
+  }
+  const ctx = categoryContext();
+  if (singleMatch) {
+    const rawId = singleMatch[1];
+    if (!/^\d+$/.test(rawId)) return sendJson(res, 400, { error: 'Invalid post id' });
+    const id = Number(rawId);
+    const item = items.find((candidate) => danbooruPostId(candidate) === id);
+    if (!item) return sendJson(res, 404, { error: 'Post not found' });
+    return sendJson(res, 200, danbooruPost(item, ctx));
+  }
+  const limitRaw = parsed.searchParams.get('limit');
+  const pageRaw = parsed.searchParams.get('page');
+  if (limitRaw !== null && (!/^\d+$/.test(limitRaw) || Number(limitRaw) < 1)) {
+    return sendJson(res, 400, { error: 'Invalid limit' });
+  }
+  if (pageRaw !== null && (!/^\d+$/.test(pageRaw) || Number(pageRaw) < 1)) {
+    return sendJson(res, 400, { error: 'Invalid page' });
+  }
+  const limit = limitRaw === null ? 20 : Math.min(100, Number(limitRaw));
+  const page = pageRaw === null ? 1 : Number(pageRaw);
+  // Reuse the app's filter pipeline: Danbooru tags -> search query.
+  const params = new URLSearchParams();
+  params.set('q', parsed.searchParams.get('tags') || '');
+  const list = filterItems(params).slice((page - 1) * limit, page * limit);
+  return sendJson(res, 200, list.map((item) => danbooruPost(item, ctx)));
+}
+
 const server = http.createServer(async (req, res) => {
   let parsed;
   try { parsed = new URL(req.url, `http://localhost:${PORT}`); }
@@ -2654,6 +2780,7 @@ const server = http.createServer(async (req, res) => {
       if (configDirty) { await saveConfig(); configDirty = false; }
       return result;
     }
+    if (parsed.pathname.startsWith('/danbooru/')) return handleDanbooru(req, res, parsed);
     const thumbMatch = parsed.pathname.match(/^\/thumb\/([^/]+)$/);
     if (thumbMatch) return serveThumb(req, res, thumbMatch[1]);
     if (parsed.pathname.startsWith('/media/')) return serveMedia(req, res, parsed.pathname);
