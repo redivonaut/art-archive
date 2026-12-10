@@ -51,11 +51,12 @@ const MIME = {
   '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.bmp': 'image/bmp', '.avif': 'image/avif', '.mp4': 'video/mp4',
   '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo', '.m4v': 'video/x-m4v',
   '.txt': 'text/plain; charset=utf-8',
 };
 
 const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif']);
-const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov']);
+const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.avi', '.m4v']);
 const MEDIA_EXT = new Set([...IMAGE_EXT, ...VIDEO_EXT]);
 const CATEGORIES = new Set(['artist', 'copyright', 'character', 'general']);
 const CONTENT_RATINGS = new Set(['safe', 'suggestive', 'explicit']);
@@ -1282,10 +1283,71 @@ function serveMedia(req, res, pathname) {
 
 /* Formats GDI+ can decode (PowerShell helper scripts/make-thumbs.ps1).
    WebP/AVIF and anything else get no thumbnail; the UI falls back to the
-   original file. Videos are skipped entirely. */
+   original file. Videos get thumbnails from ffmpeg instead (below) when
+   that optional binary is available. */
 const THUMB_SUPPORTED_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff']);
 const thumbKnownBad = new Set();
 const thumbGenerating = new Set();
+
+/* ffmpeg is an optional external binary (never an npm dependency). It is
+   probed once at startup; without it videos keep the placeholder icon and
+   nothing else changes. Detection uses stdio 'ignore' (no pipes) like
+   detectDownloader, so it works in locked-down shells. */
+let ffmpegAvailable = false;
+
+function detectFfmpeg() {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const settle = (result) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn('ffmpeg', ['-version'], { stdio: 'ignore', windowsHide: true });
+    } catch { return settle(false); }
+    timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } settle(false); }, 5000);
+    child.on('error', () => settle(false));
+    child.on('close', (code) => settle(code === 0));
+  });
+}
+
+/* Run ffmpeg to write a single frame to dst; resolve true only on a clean
+   exit. stderr is ignored — a failed frame just means no thumbnail. */
+function runFfmpegFrame(args) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args],
+        { stdio: 'ignore', windowsHide: true });
+    } catch { return resolve(false); }
+    child.on('error', () => resolve(false));
+    child.on('close', (code) => resolve(code === 0));
+  });
+}
+
+/* Extract one frame ~1s into a video. Clips shorter than the seek target
+   produce no frame, so retry from 0; a missing output file counts as
+   failure. Never throws — callers get a boolean. */
+async function extractVideoThumb(src, dst) {
+  const frameArgs = ['-frames:v', '1', '-q:v', '2', '-y', dst];
+  for (const seek of ['1', '0']) {
+    if (await runFfmpegFrame(['-ss', seek, '-i', src, ...frameArgs])
+      && fs.existsSync(dst)) return true;
+  }
+  await fsp.unlink(dst).catch(() => {}); // drop any partial output
+  return false;
+}
+
+/* True when a thumbnail can be generated for this item right now. */
+function thumbSupported(item) {
+  const ext = path.extname(item.filename).toLowerCase();
+  if (item.kind === 'video') return ffmpegAvailable && VIDEO_EXT.has(ext);
+  return item.kind === 'image' && THUMB_SUPPORTED_EXT.has(ext);
+}
 
 function thumbPathFor(id) {
   return path.join(THUMB_DIR, `${id}.jpg`);
@@ -1308,32 +1370,42 @@ function spawnThumbBatch(pairs) {
 
 /* Generate thumbnails for freshly imported items in the background so
    imports stay fast. Until a thumbnail exists, GET /thumb/<id> answers 404
-   and the UI falls back to the original file. */
+   and the UI falls back to the original file. Videos are decoded one at a
+   time (ffmpeg is CPU-heavy); one bad file never stops the loop. */
 function queueThumbs(newItems) {
-  const pending = newItems.filter((item) => item.kind === 'image'
-    && THUMB_SUPPORTED_EXT.has(path.extname(item.filename).toLowerCase())
+  const pending = newItems.filter((item) => thumbSupported(item)
     && !fs.existsSync(thumbPathFor(item.id)));
   if (!pending.length) return;
   const CHUNK = 12;
   (async () => {
     const root = resolveArchiveRoot();
-    for (let i = 0; i < pending.length; i += CHUNK) {
-      const chunk = pending.slice(i, i + CHUNK);
+    const images = pending.filter((item) => item.kind === 'image');
+    for (let i = 0; i < images.length; i += CHUNK) {
+      const chunk = images.slice(i, i + CHUNK);
       await spawnThumbBatch(chunk.map((item) => ({
         src: fromStoredPath(root, item.path),
         dst: thumbPathFor(item.id),
       })));
+    }
+    for (const item of pending) {
+      if (item.kind !== 'video') continue;
+      try {
+        await extractVideoThumb(fromStoredPath(root, item.path), thumbPathFor(item.id));
+      } catch { /* per-file failure: leave it without a thumbnail */ }
     }
   })().catch(() => {});
 }
 
 async function serveThumb(req, res, id) {
   const item = items.find((i) => i.id === id);
-  if (!item || item.kind !== 'image') return sendJson(res, 404, { error: 'Not found' });
+  if (!item || (item.kind !== 'image' && item.kind !== 'video')) {
+    return sendJson(res, 404, { error: 'Not found' });
+  }
   const thumb = thumbPathFor(id);
   if (!fs.existsSync(thumb)) {
-    const ext = path.extname(item.filename).toLowerCase();
-    if (!THUMB_SUPPORTED_EXT.has(ext) || thumbKnownBad.has(id)) {
+    /* No ffmpeg means no video thumbnail — answer 404 without spawning
+       anything (and without logging, so requests stay quiet). */
+    if (!thumbSupported(item) || thumbKnownBad.has(id)) {
       return sendJson(res, 404, { error: 'No thumbnail' });
     }
     if (!thumbGenerating.has(id)) {
@@ -1342,7 +1414,8 @@ async function serveThumb(req, res, id) {
       catch { return sendJson(res, 404, { error: 'Not found' }); }
       thumbGenerating.add(id);
       try {
-        await spawnThumbBatch([{ src, dst: thumb }]);
+        if (item.kind === 'video') await extractVideoThumb(src, thumb);
+        else await spawnThumbBatch([{ src, dst: thumb }]);
       } finally { thumbGenerating.delete(id); }
     }
     if (!fs.existsSync(thumb)) {
@@ -2594,11 +2667,17 @@ const server = http.createServer(async (req, res) => {
 });
 
 loadState()
+  .then(detectFfmpeg)
+  .then((found) => { ffmpegAvailable = found; })
   .then(backfillDimensions)
   .then(() => server.listen(PORT, () => {
     console.log(`\n  Art Archive Dashboard`);
     console.log(`  Open:  http://localhost:${PORT}`);
     console.log(`  Files: ${resolveArchiveRoot()}`);
-    console.log(`  Items: ${items.length}\n`);
+    console.log(`  Items: ${items.length}`);
+    console.log(`  Video thumbs: ${ffmpegAvailable
+      ? 'ffmpeg detected — frames extracted on import'
+      : 'ffmpeg not found — videos keep the placeholder icon (install ffmpeg to enable them)'}`);
+    console.log();
   }))
   .catch((error) => { console.error('Failed to start:', error); process.exit(1); });

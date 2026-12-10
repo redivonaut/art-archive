@@ -359,12 +359,12 @@ function tagChips(tags, limit = 3) {
 
 function thumbHtml(item) {
   const url = mediaUrl(item.path);
-  if (item.kind === 'video') {
-    return `<video src="${esc(url)}#t=0.1" muted preload="metadata" playsinline style="width:100%;height:100%;object-fit:cover"></video>`;
-  }
-  /* Cached thumbnail first; if it is not ready (unsupported format, still
-     generating) fall back to the original file, then to a placeholder. */
-  return `<img loading="lazy" src="/thumb/${esc(item.id)}" data-fallback="${esc(url)}" alt="${esc(item.title || item.filename)}"
+  /* Cached thumbnail first. Images fall back to the original file when no
+     thumbnail is ready (unsupported format, still generating); videos have
+     no such fallback — an <img> can never show a video — so without ffmpeg
+     (GET /thumb 404) the grid shows the placeholder icon. */
+  const fallback = item.kind === 'video' ? '' : esc(url);
+  return `<img loading="lazy" src="/thumb/${esc(item.id)}" data-fallback="${fallback}" alt="${esc(item.title || item.filename)}"
     onerror="if(this.dataset.fallback){var u=this.dataset.fallback;this.dataset.fallback='';this.src=u}else{this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=placeholder>▨</div>')}">`;
 }
 
