@@ -10,13 +10,23 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
-const { exec } = require('child_process');
+const { exec, spawn } = require('child_process');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'archive.json');
+const DB_FILE = path.join(DATA_DIR, 'archive.db');
 const WIKI_IMAGE_DIR = path.join(DATA_DIR, 'wiki-images');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP = 20;
+const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
+const BACKUP_NAME_RE = /^archive-\d{8}-\d{6}\.json$/;
+const THUMB_DIR = path.join(DATA_DIR, 'thumbs');
+const THUMB_SCRIPT = path.join(ROOT, 'scripts', 'make-thumbs.ps1');
+const PHASH_DIR = path.join(DATA_DIR, 'phash');
+const PHASH_SCRIPT = path.join(ROOT, 'scripts', 'make-phash.ps1');
+const DOWNLOAD_DIR = path.join(DATA_DIR, 'downloads');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT = Number(process.env.PORT || 8787);
 const MAX_UPLOAD = 200 * 1024 * 1024;
@@ -28,8 +38,10 @@ const DEFAULT_CONFIG = {
   defaultArtist: 'Unknown',
   sourceFolders: [],
   duplicateHandling: 'skip',
+  backend: 'json',
   tagCategories: {},
   defaultContentRating: 'safe',
+  saucenaoApiKey: '',
 };
 
 const MIME = {
@@ -54,6 +66,12 @@ let collections = [];
 let wiki = [];
 let configDirty = false;
 
+/* Optional SQLite backend (node:sqlite, Node 22.5+). When unavailable the
+   server silently stays on the JSON file. */
+let DatabaseSync = null;
+try { ({ DatabaseSync } = require('node:sqlite')); } catch { DatabaseSync = null; }
+let db = null;
+
 const WIKI_TYPES = new Set(['artist', 'copyright', 'character', 'general']);
 
 /* ------------------------------------------------------------------ */
@@ -66,34 +84,186 @@ async function writeJson(file, value) {
   await fsp.rename(tmp, file);
 }
 
+/* SQLite store: each record is stored as a JSON blob in a row keyed by id,
+   so adding metadata fields later never requires a schema migration. All
+   writes happen inside one transaction so the file is never half-written. */
+function openDatabase() {
+  if (!db) db = new DatabaseSync(DB_FILE);
+  db.exec(`CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS collections (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS wiki (id TEXT PRIMARY KEY, data TEXT NOT NULL);`);
+  return db;
+}
+
+function sqliteReadAll() {
+  openDatabase();
+  items = db.prepare('SELECT data FROM items').all().map((row) => JSON.parse(row.data));
+  collections = db.prepare('SELECT data FROM collections').all().map((row) => JSON.parse(row.data));
+  wiki = db.prepare('SELECT data FROM wiki').all().map((row) => JSON.parse(row.data));
+}
+
+function sqliteWriteAll() {
+  openDatabase();
+  db.exec('BEGIN');
+  try {
+    db.exec('DELETE FROM items');
+    db.exec('DELETE FROM collections');
+    db.exec('DELETE FROM wiki');
+    const insItem = db.prepare('INSERT INTO items (id, data) VALUES (?, ?)');
+    const insCol = db.prepare('INSERT INTO collections (id, data) VALUES (?, ?)');
+    const insWiki = db.prepare('INSERT INTO wiki (id, data) VALUES (?, ?)');
+    for (const item of items) {
+      if (!item.id) item.id = crypto.randomUUID();
+      insItem.run(item.id, JSON.stringify(item));
+    }
+    for (const col of collections) {
+      if (!col.id) col.id = crypto.randomUUID();
+      insCol.run(col.id, JSON.stringify(col));
+    }
+    for (const page of wiki) {
+      if (!page.id) page.id = crypto.randomUUID();
+      insWiki.run(page.id, JSON.stringify(page));
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* nothing committed */ }
+    throw error;
+  }
+}
+
+function adoptRawState(raw) {
+  if (Array.isArray(raw)) { items = raw; collections = []; wiki = []; }
+  else if (raw && typeof raw === 'object') {
+    items = Array.isArray(raw.items) ? raw.items : [];
+    collections = Array.isArray(raw.collections) ? raw.collections : [];
+    wiki = Array.isArray(raw.wiki) ? raw.wiki : [];
+  } else { items = []; collections = []; wiki = []; }
+}
+
+async function readJsonFile(file) {
+  try { return JSON.parse(await fsp.readFile(file, 'utf8')); }
+  catch { return null; }
+}
+
 async function loadState() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(WIKI_IMAGE_DIR, { recursive: true });
+  await fsp.mkdir(THUMB_DIR, { recursive: true });
+  await fsp.mkdir(PHASH_DIR, { recursive: true });
   try {
     config = { ...DEFAULT_CONFIG, ...JSON.parse(await fsp.readFile(CONFIG_FILE, 'utf8')) };
   } catch {
     config = { ...DEFAULT_CONFIG };
     await writeJson(CONFIG_FILE, config);
   }
-  try {
-    const raw = JSON.parse(await fsp.readFile(DATA_FILE, 'utf8'));
-    if (Array.isArray(raw)) { items = raw; collections = []; wiki = []; }
-    else {
-      items = Array.isArray(raw.items) ? raw.items : [];
-      collections = Array.isArray(raw.collections) ? raw.collections : [];
-      wiki = Array.isArray(raw.wiki) ? raw.wiki : [];
+  const useSqlite = config.backend === 'sqlite' && DatabaseSync;
+  if (useSqlite) {
+    openDatabase();
+    sqliteReadAll();
+    if (!items.length && !collections.length && !wiki.length) {
+      // Empty database: migrate the JSON file across on first run.
+      const raw = await readJsonFile(DATA_FILE);
+      if (raw) {
+        adoptRawState(raw);
+        sqliteWriteAll();
+      }
     }
-  } catch {
-    items = []; collections = []; wiki = [];
+  } else {
+    adoptRawState(await readJsonFile(DATA_FILE));
+    if (!items.length && !collections.length && !wiki.length && DatabaseSync) {
+      // No JSON data but a SQLite database exists: migrate back.
+      openDatabase();
+      sqliteReadAll();
+      if (items.length || collections.length || wiki.length) {
+        await writeJson(DATA_FILE, { items, collections, wiki });
+      }
+    }
   }
   await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
 }
 
 const saveData = async () => {
-  await writeJson(DATA_FILE, { items, collections, wiki });
+  await rotateBackup();
+  if (config.backend === 'sqlite' && DatabaseSync) sqliteWriteAll();
+  else await writeJson(DATA_FILE, { items, collections, wiki });
   if (configDirty) { await saveConfig(); configDirty = false; }
 };
 const saveConfig = () => writeJson(CONFIG_FILE, config);
+
+/**
+ * Best-effort fill of width/height for image items archived before
+ * dimension capture existed. Only reads file headers, so it stays cheap
+ * even for large archives; items whose files are missing are skipped.
+ */
+async function backfillDimensions() {
+  let changed = false;
+  const root = resolveArchiveRoot();
+  for (const item of items) {
+    if (item.kind !== 'image' || (item.width > 0 && item.height > 0)) continue;
+    const abs = fromStoredPath(root, item.path);
+    if (!fs.existsSync(abs)) continue;
+    const dims = imageDimensions(abs);
+    if (dims && dims.width > 0 && dims.height > 0) {
+      item.width = dims.width;
+      item.height = dims.height;
+      changed = true;
+    }
+  }
+  if (changed) await saveData();
+}
+
+function fileStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+/** Parse a backup filename's timestamp stamp (local time). */
+function parseBackupStamp(name) {
+  const m = String(name).match(/^archive-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.json$/);
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+}
+
+/**
+ * Keep up to BACKUP_KEEP timestamped JSON snapshots of the archive data
+ * (at most one new snapshot per hour, so bulk editing does not flood the
+ * disk). Snapshots are taken *before* each save, so they always hold the
+ * previous state. They are written from memory rather than copied from
+ * disk, so backups work the same on either storage backend (and on a
+ * fresh install with no archive.json yet). The age of the newest backup
+ * is read from its filename stamp, not its mtime.
+ * Failures here must never break a save.
+ */
+async function rotateBackup() {
+  try {
+    await fsp.mkdir(BACKUP_DIR, { recursive: true });
+    const listBackups = async () => (await fsp.readdir(BACKUP_DIR))
+      .filter((f) => BACKUP_NAME_RE.test(f))
+      .sort();
+    const existing = await listBackups();
+    const latest = existing[existing.length - 1];
+    if (latest) {
+      const latestTime = parseBackupStamp(latest);
+      if (latestTime && Date.now() - latestTime.getTime() < BACKUP_MIN_GAP_MS) return;
+    }
+    await writeJson(path.join(BACKUP_DIR, `archive-${fileStamp()}.json`), { items, collections, wiki });
+    const all = await listBackups();
+    for (const stale of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
+      await fsp.unlink(path.join(BACKUP_DIR, stale)).catch(() => {});
+    }
+  } catch { /* backups are best-effort */ }
+}
+
+async function sendDownload(res, filePath, downloadName) {
+  const data = await fsp.readFile(filePath);
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="${downloadName}"`,
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
 
 function resolveArchiveRoot() {
   return path.isAbsolute(config.archiveRoot)
@@ -129,11 +299,33 @@ function readBody(req, limit = 4 * 1024 * 1024) {
   });
 }
 
-async function readJsonBody(req) {
-  const raw = await readBody(req);
+async function readJsonBody(req, limit = 4 * 1024 * 1024) {
+  const raw = await readBody(req, limit);
   if (!raw.length) return {};
   try { return JSON.parse(raw.toString('utf8')); }
   catch { throw Object.assign(new Error('Invalid JSON body'), { code: 'BAD_JSON' }); }
+}
+
+/* ------------------------------------------------------------------ */
+/* Metadata export helpers                                             */
+/* ------------------------------------------------------------------ */
+
+const CSV_COLUMNS = [
+  'id', 'filename', 'path', 'title', 'fandom', 'artist', 'tags', 'rating',
+  'favorite', 'contentRating', 'date', 'addedAt', 'size', 'width', 'height',
+  'mime', 'kind', 'sourceUrl', 'sourceHandle', 'sourceAuthor', 'sourceText',
+  'note', 'collectionIds',
+];
+
+function csvCell(value) {
+  const s = Array.isArray(value) ? value.join('; ') : String(value ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+function itemsToCsv() {
+  const lines = [CSV_COLUMNS.join(',')];
+  for (const item of items) lines.push(CSV_COLUMNS.map((col) => csvCell(item[col])).join(','));
+  return lines.join('\r\n');
 }
 
 function safeSegment(input, fallback = '') {
@@ -175,7 +367,9 @@ function relativePathFor(meta, filename) {
   if (!parts.length) parts.push(tokens.fandom, 'file');
   const last = parts[parts.length - 1];
   if (!path.extname(last)) parts[parts.length - 1] = `${last || 'file'}.${tokens.ext}`;
-  return parts.join(path.sep);
+  // Stored archive paths always use forward slashes (see toStoredPath), so
+  // join with '/' to keep comparisons against item.path correct on Windows.
+  return parts.join('/');
 }
 
 function uniqueDestination(root, relative) {
@@ -212,6 +406,7 @@ function normalizeDate(input) {
   const raw = String(input).trim();
   if (!raw) return '';
   if (/^\d{10,13}$/.test(raw)) return normalizeDate(Number(raw));
+  if (/^\d{8}$/.test(raw)) return normalizeDate(`${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`);
   let date = new Date(raw);
   if (!Number.isNaN(date.getTime())) return date.toISOString();
   const match = raw.match(/^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+([+-]\d{4})\s+(\d{4})$/);
@@ -263,9 +458,90 @@ function normalizeMeta(input = {}) {
   };
 }
 
+/**
+ * Best-effort image dimensions parsed straight from file headers
+ * (PNG, GIF, BMP, WebP, JPEG, AVIF/HEIF). Pure JS so there is no image
+ * library dependency; only the first 64 KB is read. Returns
+ * { width, height } or null when the format is unknown or unreadable.
+ */
+function imageDimensions(filePath) {
+  let buf;
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const head = Buffer.alloc(64 * 1024);
+      const read = fs.readSync(fd, head, 0, head.length, 0);
+      buf = head.subarray(0, read);
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  if (buf.length < 24) return null;
+  const ascii = (start, end) => buf.subarray(start, end).toString('ascii');
+  // PNG: signature then IHDR with big-endian width/height at offsets 16/20.
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // GIF: logical screen width/height, little-endian u16 at offsets 6/8.
+  if (ascii(0, 3) === 'GIF' && (ascii(3, 6) === '87a' || ascii(3, 6) === '89a')) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  // BMP: DIB header signed width/height at offsets 18/22 (height may be
+  // negative for top-down bitmaps).
+  if (ascii(0, 2) === 'BM' && buf.length >= 26) {
+    return { width: Math.abs(buf.readInt32LE(18)), height: Math.abs(buf.readInt32LE(22)) };
+  }
+  // WebP: RIFF container with VP8 (lossy), VP8L (lossless) or VP8X (extended).
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+    const fourcc = ascii(12, 16);
+    if (fourcc === 'VP8 ' && buf.length >= 30 &&
+        buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (fourcc === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (fourcc === 'VP8X' && buf.length >= 27) {
+      return {
+        width: 1 + buf[21] + (buf[22] << 8) + (buf[23] << 16),
+        height: 1 + buf[24] + (buf[25] << 8) + (buf[26] << 16),
+      };
+    }
+    return null;
+  }
+  // JPEG: walk the marker segments to the first start-of-frame header.
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) { offset += 1; continue; }
+      const marker = buf[offset + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2; continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const length = buf.readUInt16BE(offset + 2);
+      if (length < 2) break;
+      // SOF0-SOF3, SOF5-SOF7, SOF9-SOF11, SOF13-SOF15 carry the geometry;
+      // DHT (0xc4), JPG (0xc8) and DAC (0xcc) do not.
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
+      }
+      offset += 2 + length;
+    }
+    return null;
+  }
+  // AVIF/HEIF: best-effort scan for an ispe (image spatial properties) box.
+  const ispe = buf.indexOf(Buffer.from('ispe'), 0);
+  if (ispe > 0 && ispe + 16 <= buf.length) {
+    return { width: buf.readUInt32BE(ispe + 8), height: buf.readUInt32BE(ispe + 12) };
+  }
+  return null;
+}
+
 function makeItem(meta, filename, absolute, root, extra = {}) {
   const ext = path.extname(filename).toLowerCase();
   const now = new Date().toISOString();
+  const dims = VIDEO_EXT.has(ext) ? null : imageDimensions(absolute);
   return {
     id: crypto.randomUUID(),
     filename: path.basename(absolute),
@@ -273,6 +549,8 @@ function makeItem(meta, filename, absolute, root, extra = {}) {
     mime: MIME[ext] || (VIDEO_EXT.has(ext) ? 'video/mp4' : 'image/jpeg'),
     kind: VIDEO_EXT.has(ext) ? 'video' : 'image',
     size: extra.size || 0,
+    width: dims ? dims.width : 0,
+    height: dims ? dims.height : 0,
     hash: extra.hash || '',
     sourcePath: extra.sourcePath || '',
     sourceUrl: extra.sourceUrl || '',
@@ -319,7 +597,7 @@ function ensureWiki(name, type, extra = {}) {
     id: crypto.randomUUID(),
     name: canonical,
     type: WIKI_TYPES.has(type) ? type : 'general',
-    aliases: [], links: [], notes: '', auto: true,
+    aliases: [], links: [], implications: [], notes: '', auto: true,
     image: '', imageSource: '', avatarUrl: '',
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
@@ -377,6 +655,11 @@ function renameWikiReferences(oldName, newName) {
       delete config.tagCategories[tag];
       config.tagCategories[newName] = category;
       configDirty = true;
+    }
+  }
+  for (const entry of wiki) {
+    if (entry.implications) {
+      entry.implications = entry.implications.map((tag) => wikiKey(tag) === oldKey ? newName : tag);
     }
   }
 }
@@ -510,6 +793,9 @@ function applyWikiFields(entry, body) {
   const aliasInput = Array.isArray(body.aliases) ? body.aliases : String(body.aliases || '').split(/[\n,]/);
   entry.aliases = [...new Set(aliasInput.map((a) => String(a || '').trim().replace(/^@/, '').slice(0, 80))
     .filter(Boolean))].filter((a) => wikiKey(a) !== wikiKey(entry.name)).slice(0, 30);
+  const impInput = Array.isArray(body.implications) ? body.implications : String(body.implications || '').split(/[\n,]/);
+  entry.implications = [...new Set(impInput.map((t) => String(t || '').trim().slice(0, 80))
+    .filter(Boolean))].filter((t) => wikiKey(t) !== wikiKey(entry.name)).slice(0, 30);
   const linkInput = Array.isArray(body.links) ? body.links : String(body.links || '').split('\n');
   entry.links = linkInput.map((line) => {
     if (line && typeof line === 'object') return { url: String(line.url || '').trim(), label: String(line.label || '').trim() };
@@ -582,6 +868,30 @@ function tokenizeSearch(input) {
   return result;
 }
 
+/* Search-token predicates for date ranges and file sizes. Dates accept
+   YYYY-MM-DD, YYYY/MM/DD or YYYYMMDD; sizes accept optional >, >=, <=, <
+   or = operators with kb/mb/gb/tb suffixes (1024-based) or a plain byte
+   count — a bare number means "at least that big". */
+function normalizeSearchDate(value) {
+  const m = String(value || '').trim().match(/^(\d{4})[-/.]?(\d{1,2})[-/.]?(\d{1,2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function parseSizePredicate(value) {
+  const m = String(value || '').trim().match(/^(>=|<=|=|>|<)?\s*([0-9]+(?:\.[0-9]+)?)\s*(kb|mb|gb|tb)?$/i);
+  if (!m) return null;
+  const mult = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 }[(m[3] || 'b').toLowerCase()];
+  const bytes = Math.round(Number(m[2]) * mult);
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  return { op: m[1] || '>=', bytes };
+}
+
 function tokenMatches(item, token, ctx) {
   const value = token.value;
   if (!value) return true;
@@ -617,6 +927,25 @@ function tokenMatches(item, token, ctx) {
         String(item.sourceAuthor || '').toLowerCase().includes(value); break;
     case 'type':
       match = item.kind === value || String(item.mime || '').includes(value); break;
+    case 'after': case 'since': {
+      const day = normalizeSearchDate(value);
+      match = Boolean(day) && String(item.addedAt || '').slice(0, 10) >= day; break;
+    }
+    case 'before': case 'until': {
+      const day = normalizeSearchDate(value);
+      match = Boolean(day) && String(item.addedAt || '').slice(0, 10) <= day; break;
+    }
+    case 'size': case 'filesize': case 'bytes': {
+      const pred = parseSizePredicate(value);
+      if (!pred) { match = false; break; }
+      const size = item.size || 0;
+      match = pred.op === '>' ? size > pred.bytes
+        : pred.op === '>=' ? size >= pred.bytes
+        : pred.op === '<' ? size < pred.bytes
+        : pred.op === '<=' ? size <= pred.bytes
+        : size === pred.bytes;
+      break;
+    }
     default: {
       const haystack = [item.title, item.fandom, item.artist, item.note, item.filename,
         item.sourceUrl, item.sourceHandle, item.sourceText, ...(item.tags || [])]
@@ -948,6 +1277,418 @@ function serveMedia(req, res, pathname) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Thumbnails                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Formats GDI+ can decode (PowerShell helper scripts/make-thumbs.ps1).
+   WebP/AVIF and anything else get no thumbnail; the UI falls back to the
+   original file. Videos are skipped entirely. */
+const THUMB_SUPPORTED_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff']);
+const thumbKnownBad = new Set();
+const thumbGenerating = new Set();
+
+function thumbPathFor(id) {
+  return path.join(THUMB_DIR, `${id}.jpg`);
+}
+
+function spawnThumbBatch(pairs) {
+  return new Promise((resolve) => {
+    if (!pairs.length || !fs.existsSync(THUMB_SCRIPT)) return resolve();
+    let child;
+    try {
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', THUMB_SCRIPT,
+        ...pairs.flatMap((pair) => [pair.src, pair.dst]),
+      ], { stdio: 'ignore', windowsHide: true });
+    } catch { return resolve(); }
+    child.on('error', () => resolve());
+    child.on('close', () => resolve());
+  });
+}
+
+/* Generate thumbnails for freshly imported items in the background so
+   imports stay fast. Until a thumbnail exists, GET /thumb/<id> answers 404
+   and the UI falls back to the original file. */
+function queueThumbs(newItems) {
+  const pending = newItems.filter((item) => item.kind === 'image'
+    && THUMB_SUPPORTED_EXT.has(path.extname(item.filename).toLowerCase())
+    && !fs.existsSync(thumbPathFor(item.id)));
+  if (!pending.length) return;
+  const CHUNK = 12;
+  (async () => {
+    const root = resolveArchiveRoot();
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      await spawnThumbBatch(chunk.map((item) => ({
+        src: fromStoredPath(root, item.path),
+        dst: thumbPathFor(item.id),
+      })));
+    }
+  })().catch(() => {});
+}
+
+async function serveThumb(req, res, id) {
+  const item = items.find((i) => i.id === id);
+  if (!item || item.kind !== 'image') return sendJson(res, 404, { error: 'Not found' });
+  const thumb = thumbPathFor(id);
+  if (!fs.existsSync(thumb)) {
+    const ext = path.extname(item.filename).toLowerCase();
+    if (!THUMB_SUPPORTED_EXT.has(ext) || thumbKnownBad.has(id)) {
+      return sendJson(res, 404, { error: 'No thumbnail' });
+    }
+    if (!thumbGenerating.has(id)) {
+      let src;
+      try { src = fromStoredPath(resolveArchiveRoot(), item.path); }
+      catch { return sendJson(res, 404, { error: 'Not found' }); }
+      thumbGenerating.add(id);
+      try {
+        await spawnThumbBatch([{ src, dst: thumb }]);
+      } finally { thumbGenerating.delete(id); }
+    }
+    if (!fs.existsSync(thumb)) {
+      thumbKnownBad.add(id);
+      return sendJson(res, 404, { error: 'No thumbnail' });
+    }
+  }
+  const stat = await fsp.stat(thumb).catch(() => null);
+  if (!stat || !stat.isFile()) return sendJson(res, 404, { error: 'Not found' });
+  res.writeHead(200, {
+    'Content-Type': 'image/jpeg', 'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
+  });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(thumb).pipe(res);
+}
+
+/* ------------------------------------------------------------------ */
+/* Perceptual near-duplicates (dHash fingerprints)                     */
+/* ------------------------------------------------------------------ */
+
+/* Exact SHA-256 hashes (item.hash) only catch byte-identical files. To also
+   find re-encodes, resizes and small crops we compute a 64-bit dHash per
+   image with scripts/make-phash.ps1 (same zero-dependency .NET path as the
+   thumbnail script) and compare hashes by Hamming distance. Images within
+   NEAR_DUP_MAX_DISTANCE bits are reported as a "near duplicate" group. */
+const NEAR_DUP_MAX_DISTANCE = 8;
+const PHASH_RE = /^[0-9a-f]{16}$/;
+let phashBusy = false;
+
+function phashPathFor(id) {
+  return path.join(PHASH_DIR, `${id}.hash`);
+}
+
+function spawnPhashBatch(pairs) {
+  return new Promise((resolve) => {
+    if (!pairs.length || !fs.existsSync(PHASH_SCRIPT)) return resolve();
+    let child;
+    try {
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', PHASH_SCRIPT,
+        ...pairs.flatMap((pair) => [pair.src, pair.dst]),
+      ], { stdio: 'ignore', windowsHide: true });
+    } catch { return resolve(); }
+    child.on('error', () => resolve());
+    child.on('close', () => resolve());
+  });
+}
+
+function phashSupported(item) {
+  return item.kind === 'image' && !item.phash
+    && THUMB_SUPPORTED_EXT.has(path.extname(item.filename).toLowerCase());
+}
+
+/* Fingerprint freshly imported items in the background, same pattern as
+   queueThumbs: the import response stays fast and results appear shortly. */
+function queuePhashes(newItems) {
+  const pending = newItems.filter(phashSupported);
+  if (!pending.length) return;
+  const CHUNK = 12;
+  (async () => {
+    const root = resolveArchiveRoot();
+    let changed = false;
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      const jobs = [];
+      for (const item of chunk) {
+        try { jobs.push({ item, src: fromStoredPath(root, item.path) }); }
+        catch { /* unreadable path — skip */ }
+      }
+      if (jobs.length) {
+        await spawnPhashBatch(jobs.map((job) => ({ src: job.src, dst: phashPathFor(job.item.id) })));
+      }
+      for (const job of jobs) {
+        const file = phashPathFor(job.item.id);
+        const hex = (await fsp.readFile(file, 'utf8').catch(() => '')).trim().toLowerCase();
+        try { await fsp.unlink(file); } catch { /* already gone */ }
+        if (PHASH_RE.test(hex) && !job.item.phash) {
+          job.item.phash = hex;
+          changed = true;
+        }
+      }
+    }
+    if (changed) await saveData();
+  })().catch(() => {});
+}
+
+/* Hamming distance between two 64-bit dHashes, via a byte popcount table. */
+const PHASH_POPCOUNT = new Uint8Array(256);
+for (let i = 1; i < 256; i += 1) PHASH_POPCOUNT[i] = (i & 1) + PHASH_POPCOUNT[i >> 1];
+
+function phashBytes(hex) {
+  const bytes = new Uint8Array(8);
+  for (let i = 0; i < 8; i += 1) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+function phashDistance(a, b) {
+  let dist = 0;
+  for (let i = 0; i < 8; i += 1) dist += PHASH_POPCOUNT[a[i] ^ b[i]];
+  return dist;
+}
+
+function briefItem(item) {
+  return {
+    id: item.id, filename: item.filename, path: item.path, title: item.title,
+    kind: item.kind, size: item.size, width: item.width || 0, height: item.height || 0,
+    addedAt: item.addedAt,
+  };
+}
+
+/* Which copy should be kept: biggest file first, then highest resolution,
+   then the oldest copy (the original in a re-encode pair). */
+function suggestKeep(list) {
+  if (list.length === 1) return { id: list[0].id, reason: 'only copy' };
+  const sorted = [...list].sort((a, b) => ((b.size || 0) - (a.size || 0))
+    || ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0))
+    || String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
+  const best = sorted[0];
+  const runner = sorted[1];
+  let reason = 'oldest copy';
+  if ((best.size || 0) > (runner.size || 0)) reason = 'largest file';
+  else if ((best.width || 0) * (best.height || 0) > (runner.width || 0) * (runner.height || 0)) reason = 'highest resolution';
+  return { id: best.id, reason };
+}
+
+function findDuplicateGroups() {
+  const byHash = new Map();
+  const hashed = [];
+  for (const item of items) {
+    if (item.hash) {
+      if (!byHash.has(item.hash)) byHash.set(item.hash, []);
+      byHash.get(item.hash).push(item);
+    }
+    if (item.phash && PHASH_RE.test(item.phash)) hashed.push(item);
+  }
+
+  const exact = [];
+  for (const list of byHash.values()) {
+    if (list.length < 2) continue;
+    const keep = suggestKeep(list);
+    exact.push({ items: list.map(briefItem), keepId: keep.id, keepReason: keep.reason });
+  }
+
+  /* Union-find over pairwise near matches. Byte-identical pairs are skipped
+     here — they already appear in the exact-duplicate groups. */
+  const bytesList = hashed.map((item) => phashBytes(item.phash));
+  const parent = hashed.map((_, i) => i);
+  const findRoot = (i) => {
+    while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  for (let i = 0; i < hashed.length; i += 1) {
+    for (let j = i + 1; j < hashed.length; j += 1) {
+      if (hashed[i].hash && hashed[i].hash === hashed[j].hash) continue;
+      if (phashDistance(bytesList[i], bytesList[j]) <= NEAR_DUP_MAX_DISTANCE) {
+        const ra = findRoot(i); const rb = findRoot(j);
+        if (ra !== rb) parent[rb] = ra;
+      }
+    }
+  }
+  const components = new Map();
+  for (let i = 0; i < hashed.length; i += 1) {
+    const root = findRoot(i);
+    if (!components.has(root)) components.set(root, []);
+    components.get(root).push(hashed[i]);
+  }
+  const near = [];
+  for (const list of components.values()) {
+    if (list.length < 2) continue;
+    const keep = suggestKeep(list);
+    near.push({ items: list.map(briefItem), keepId: keep.id, keepReason: keep.reason });
+  }
+
+  const missing = items.filter(phashSupported).length;
+  return { exact, near, missing };
+}
+
+/* Backfill fingerprints for everything not covered yet (e.g. items imported
+   before this feature existed). Runs synchronously for the caller; the UI
+   shows progress, and a second scan request gets a 409 while one is running. */
+async function scanAllPhashes() {
+  const pending = items.filter(phashSupported);
+  const root = resolveArchiveRoot();
+  const CHUNK = 12;
+  let scanned = 0;
+  let failed = 0;
+  for (let i = 0; i < pending.length; i += CHUNK) {
+    const chunk = pending.slice(i, i + CHUNK);
+    const jobs = [];
+    for (const item of chunk) {
+      try { jobs.push({ item, src: fromStoredPath(root, item.path) }); }
+      catch { failed += 1; }
+    }
+    if (jobs.length) {
+      await spawnPhashBatch(jobs.map((job) => ({ src: job.src, dst: phashPathFor(job.item.id) })));
+    }
+    for (const job of jobs) {
+      const file = phashPathFor(job.item.id);
+      const hex = (await fsp.readFile(file, 'utf8').catch(() => '')).trim().toLowerCase();
+      try { await fsp.unlink(file); } catch { /* already gone */ }
+      if (PHASH_RE.test(hex)) { job.item.phash = hex; scanned += 1; }
+      else failed += 1;
+    }
+  }
+  if (scanned) await saveData();
+  return { scanned, failed };
+}
+
+/* ------------------------------------------------------------------ */
+/* External downloader bridge (optional tools)                        */
+/* ------------------------------------------------------------------ */
+
+/* URL downloads are handed to an external tool — gallery-dl for image
+   galleries, yt-dlp for video sites — and whatever lands in the temp
+   folder is ingested through the normal import pipeline. Both tools are
+   optional; the app itself stays dependency-free. Detection and runs
+   avoid stdout pipes entirely (a log file plus exit codes), so they also
+   work in locked-down shells where pipes are refused. */
+
+let downloaderBusy = false;
+
+function detectDownloader(name) {
+  return new Promise((resolve) => {
+    let logPath = null;
+    let fd = null;
+    try {
+      logPath = path.join(DOWNLOAD_DIR, `.detect-${crypto.randomBytes(4).toString('hex')}.log`);
+      fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+      fd = fs.openSync(logPath, 'w');
+    } catch { logPath = null; fd = null; }
+    let done = false;
+    let timer = null;
+    const settle = (result) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      if (logPath) { try { fs.unlinkSync(logPath); } catch { /* ignore */ } }
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn(name, ['--version'], { stdio: ['ignore', fd ?? 'ignore', 'ignore'], windowsHide: true });
+    } catch { return settle({ found: false }); }
+    timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } settle({ found: false }); }, 10000);
+    child.on('error', () => settle({ found: false }));
+    child.on('close', (code) => {
+      if (code !== 0) return settle({ found: false });
+      let version = '';
+      if (logPath) {
+        try {
+          const text = fs.readFileSync(logPath, 'utf8');
+          version = text.split('\n').map((line) => line.trim()).filter(Boolean)[0] || '';
+        } catch { /* ignore */ }
+      }
+      settle(version ? { found: true, version: version.slice(0, 120) } : { found: true });
+    });
+  });
+}
+
+/* Run an external downloader with its output going to a log file; no
+   stdout pipes are involved. Resolves with the exit code and the last
+   lines of the log (the tail doubles as an error message). */
+function runDownloader(command, args, cwd, logPath) {
+  return new Promise((resolve) => {
+    let fd = null;
+    try { fd = fs.openSync(logPath, 'w'); } catch { fd = null; }
+    let child;
+    try {
+      child = spawn(command, args, { cwd, stdio: ['ignore', fd ?? 'ignore', fd ?? 'ignore'], windowsHide: true });
+    } catch (error) {
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      return resolve({ code: -1, tail: error.message });
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch { /* ignore */ } }, 10 * 60 * 1000);
+    child.on('error', () => {
+      clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      resolve({ code: -1, tail: 'Could not start the downloader' });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      let tail = '';
+      if (!timedOut) {
+        try {
+          const lines = fs.readFileSync(logPath, 'utf8').split('\n').map((line) => line.trim()).filter(Boolean);
+          tail = lines.slice(-3).join(' | ').slice(0, 400);
+        } catch { /* ignore */ }
+      }
+      if (timedOut) tail = 'The download timed out after 10 minutes and was cancelled';
+      resolve({ code: timedOut ? null : code, tail });
+    });
+  });
+}
+
+/* Recursively collect *.json sidecars a downloader wrote, keyed by the
+   name they describe: foo.png.json -> "foo.png", foo.info.json -> "foo.info". */
+async function collectSidecars(dir, out = new Map(), depth = 0) {
+  if (depth > 6) return out;
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) await collectSidecars(full, out, depth + 1);
+    else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.json') {
+      try {
+        const parsed = JSON.parse(await fsp.readFile(full, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          out.set(path.basename(entry.name, '.json'), parsed);
+        }
+      } catch { /* malformed sidecar: skip it */ }
+    }
+  }
+  return out;
+}
+
+/* Map the many sidecar shapes (gallery-dl extractors, yt-dlp info.json)
+   onto archive metadata. Best effort — unknown fields are ignored. */
+function sidecarToMeta(raw) {
+  const str = (value) => {
+    if (value == null) return '';
+    if (typeof value === 'object') return String(value.name || value.username || value.screen_name || value.fullname || '').trim();
+    return String(value).trim();
+  };
+  const firstOf = (...values) => values.find((value) => value != null && String(value).trim() !== '') ?? '';
+  let tags = raw.tags;
+  if (tags && !Array.isArray(tags) && typeof tags === 'object') tags = Object.keys(tags);
+  const ratings = {
+    e: 'explicit', q: 'suggestive', s: 'safe', g: 'safe',
+    general: 'safe', safe: 'safe', suggestive: 'suggestive',
+    questionable: 'suggestive', explicit: 'explicit',
+  };
+  return {
+    title: str(firstOf(raw.title, raw.fulltitle, raw.full_title, raw.head)),
+    artist: str(firstOf(raw.artist, raw.author, raw.uploader, raw.creator)),
+    fandom: str(firstOf(raw.fandom, raw.copyright, raw.series, raw.circle, raw.playlist)),
+    tags: Array.isArray(tags) ? tags : [],
+    date: firstOf(raw.date, raw.created_at, raw.uploaded_at, raw.upload_date, raw.pubdate, raw.timestamp, raw.year),
+    contentRating: ratings[String(raw.rating || '').toLowerCase()] || '',
+    sourceUrl: str(firstOf(raw.url, raw.webpage_url, raw.page_url, raw.source, raw.post_url, raw.archive_url)),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -958,7 +1699,7 @@ async function handleApi(req, res, parsed) {
   if (pathname === '/api/state' && method === 'GET') {
     return sendJson(res, 200, {
       config, items: filterItems(parsed.searchParams), stats: statsFrom(), collections,
-      wiki: wikiWithCounts(),
+      wiki: wikiWithCounts(), sqliteAvailable: Boolean(DatabaseSync),
     });
   }
 
@@ -984,6 +1725,8 @@ async function handleApi(req, res, parsed) {
     items.unshift(item);
     ensureWikiForItem(meta);
     await saveData();
+    queueThumbs([item]);
+    queuePhashes([item]);
     return sendJson(res, 200, { ok: true, item, duplicate: false });
   }
 
@@ -1032,7 +1775,90 @@ async function handleApi(req, res, parsed) {
       } catch (error) { errors.push({ file, error: error.message }); }
     }
     if (imported.length) await saveData();
+    queueThumbs(imported);
+    queuePhashes(imported);
     return sendJson(res, 200, { ok: true, imported: imported.length, skipped, duplicates, errors });
+  }
+
+  /* What downloader tools are available on this machine? */
+  if (pathname === '/api/downloader' && method === 'GET') {
+    const [galleryDl, ytDlp] = await Promise.all([detectDownloader('gallery-dl'), detectDownloader('yt-dlp')]);
+    return sendJson(res, 200, { ok: true, galleryDl, ytDlp });
+  }
+
+  /* Download a URL with an external tool, then ingest what it fetched. */
+  if (pathname === '/api/import-url' && method === 'POST') {
+    if (downloaderBusy) return sendJson(res, 409, { error: 'A download is already running — wait for it to finish' });
+    const body = await readJsonBody(req);
+    const tool = body.tool === 'yt-dlp' || body.tool === 'gallery-dl' ? body.tool : null;
+    if (!tool) return sendJson(res, 400, { error: 'Tool must be "gallery-dl" or "yt-dlp"' });
+    let target;
+    try { target = new URL(String(body.url || '').trim()); }
+    catch { return sendJson(res, 400, { error: 'That does not look like a URL' }); }
+    if (!/^https?:$/.test(target.protocol)) return sendJson(res, 400, { error: 'Only http(s) links can be downloaded' });
+    const detected = await detectDownloader(tool);
+    if (!detected.found) {
+      return sendJson(res, 400, { error: `${tool} was not found on PATH. Install it (e.g. "pip install ${tool}") to use URL downloads.` });
+    }
+    downloaderBusy = true;
+    const workDir = path.join(DOWNLOAD_DIR, `${fileStamp()}-${crypto.randomBytes(3).toString('hex')}`);
+    try {
+      await fsp.mkdir(workDir, { recursive: true });
+      const args = tool === 'yt-dlp'
+        ? ['--write-info-json', '--no-playlist', target.href]
+        : ['--write-metadata', target.href];
+      const run = await runDownloader(tool, args, workDir, path.join(workDir, 'downloader.log'));
+      const files = await scanMediaFolder(workDir, true);
+      if (!files.length) {
+        await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        if (run.code !== 0) return sendJson(res, 502, { error: `${tool} failed${run.tail ? `: ${run.tail}` : ''}` });
+        return sendJson(res, 400, { error: 'The download finished but no media files were found' });
+      }
+      const sidecars = await collectSidecars(workDir);
+      const root = resolveArchiveRoot();
+      const imported = [];
+      const errors = [];
+      let duplicates = 0;
+      for (const file of files) {
+        try {
+          const content = await fsp.readFile(file);
+          const dup = isDuplicate(content);
+          if (dup.duplicate) { duplicates += 1; continue; }
+          const filename = safeSegment(path.basename(file), 'untitled') || 'untitled';
+          const stem = path.parse(file).name;
+          const side = sidecarToMeta(sidecars.get(path.basename(file)) || sidecars.get(`${stem}.info`) || sidecars.get(stem) || {});
+          const meta = normalizeMeta({
+            title: side.title || path.parse(filename).name,
+            fandom: side.fandom,
+            artist: side.artist,
+            tags: side.tags,
+            date: side.date,
+            contentRating: side.contentRating || undefined,
+          });
+          const full = uniqueDestination(root, relativePathFor(meta, filename));
+          await fsp.mkdir(path.dirname(full), { recursive: true });
+          const fileStat = await fsp.stat(file);
+          await fsp.copyFile(file, full);
+          const item = makeItem(meta, filename, full, root, {
+            size: fileStat.size, hash: dup.hash,
+            sourceUrl: side.sourceUrl || target.href, sourceAuthor: side.artist,
+          });
+          items.unshift(item);
+          ensureWikiForItem(meta);
+          imported.push(item);
+        } catch (error) { errors.push({ file: path.basename(file), error: error.message }); }
+      }
+      await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      if (imported.length) await saveData();
+      queueThumbs(imported);
+      queuePhashes(imported);
+      const warning = run.code !== 0
+        ? `${tool} exited with code ${run.code}; imported what it managed to download`
+        : '';
+      return sendJson(res, 200, { ok: true, imported: imported.length, duplicates, errors, tool, warning });
+    } finally {
+      downloaderBusy = false;
+    }
   }
 
   /* Resolve a link without importing it (for the preview step) */
@@ -1094,6 +1920,8 @@ async function handleApi(req, res, parsed) {
       } catch (error) { errors.push({ url: image.url, error: error.message }); }
     }
     if (imported.length) await saveData();
+    queueThumbs(imported);
+    queuePhashes(imported);
     return sendJson(res, 200, {
       ok: true, imported: imported.length, duplicates, errors,
       items: imported, sourceUrl: info.sourceUrl, handle: info.handle,
@@ -1157,7 +1985,7 @@ async function handleApi(req, res, parsed) {
     const entry = {
       id: crypto.randomUUID(), name,
       type: WIKI_TYPES.has(body.type) ? body.type : 'general',
-      aliases: [], links: [], notes: '', auto: false,
+      aliases: [], links: [], implications: [], notes: '', auto: false,
       image: '', imageSource: '', avatarUrl: '',
       createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
     };
@@ -1301,10 +2129,13 @@ async function handleApi(req, res, parsed) {
     }
     if (method === 'DELETE') {
       const body = await readJsonBody(req).catch(() => ({}));
+      const item = items[index];
       if (body.deleteFile === true) {
-        const full = fromStoredPath(resolveArchiveRoot(), items[index].path);
+        const full = fromStoredPath(resolveArchiveRoot(), item.path);
         await fsp.unlink(full).catch(() => {});
       }
+      await fsp.unlink(thumbPathFor(item.id)).catch(() => {});
+      thumbKnownBad.delete(item.id);
       items.splice(index, 1);
       await saveData();
       return sendJson(res, 200, { ok: true });
@@ -1342,8 +2173,61 @@ async function handleApi(req, res, parsed) {
     return sendJson(res, 200, { ok: true, moved, errors });
   }
 
+  if (pathname === '/api/rename' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const ids = Array.isArray(body.ids) ? body.ids.slice(0, 5000) : [];
+    const template = String(body.template || '').trim();
+    const dryRun = body.dryRun === true;
+    if (!ids.length) return sendJson(res, 400, { error: 'No items given' });
+    if (!template) return sendJson(res, 400, { error: 'A filename template is required' });
+    const root = resolveArchiveRoot();
+    const plans = [];
+    const claimed = new Set();
+    for (const id of ids) {
+      const item = items.find((i) => i.id === id);
+      if (!item) { plans.push({ id, from: '', to: '', error: 'Item not found' }); continue; }
+      const tokens = { ...tokensFor(item, item.filename), id: item.id };
+      let name = template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) =>
+        (Object.prototype.hasOwnProperty.call(tokens, key) ? String(tokens[key]) : match));
+      name = safeSegment(name.split(/[\\/]/).pop() || '', '');
+      if (!name) name = item.filename;
+      if (!path.extname(name)) name += `.${tokens.ext}`;
+      if (name === item.filename) { plans.push({ id, from: item.filename, to: name, unchanged: true }); continue; }
+      let oldFull;
+      try { oldFull = fromStoredPath(root, item.path); } catch (error) {
+        plans.push({ id, from: item.filename, to: name, error: 'Stored path is invalid' }); continue;
+      }
+      if (!fs.existsSync(oldFull)) { plans.push({ id, from: item.filename, to: name, error: 'File missing on disk' }); continue; }
+      const dir = path.dirname(oldFull);
+      const ext = path.extname(name);
+      const base = name.slice(0, -ext.length);
+      let target = path.join(dir, name);
+      for (let i = 1; (fs.existsSync(target) || claimed.has(target.toLowerCase())) && i <= 100000; i += 1) {
+        target = path.join(dir, `${base}-${i}${ext}`);
+      }
+      const plan = { id, from: item.filename, to: path.basename(target), full: toStoredPath(root, target) };
+      plans.push(plan);
+      if (!dryRun) {
+        try {
+          await fsp.rename(oldFull, target);
+          claimed.add(target.toLowerCase());
+          item.path = toStoredPath(root, target);
+          item.filename = path.basename(target);
+        } catch (error) { plan.error = error.message; }
+      } else {
+        claimed.add(target.toLowerCase());
+      }
+    }
+    if (!dryRun) await saveData();
+    const renamed = plans.filter((p) => !p.error && !p.unchanged).length;
+    const unchanged = plans.filter((p) => p.unchanged).length;
+    const failed = plans.filter((p) => p.error).length;
+    return sendJson(res, 200, { ok: true, dryRun, renamed, unchanged, failed, plans });
+  }
+
   if (pathname === '/api/config' && method === 'PUT') {
     const body = await readJsonBody(req);
+    const prevBackend = config.backend;
     config = { ...config, ...body };
     config.archiveRoot = String(config.archiveRoot || 'archive');
     config.organizeTemplate = String(config.organizeTemplate || DEFAULT_CONFIG.organizeTemplate);
@@ -1352,9 +2236,269 @@ async function handleApi(req, res, parsed) {
     config.tagCategories = config.tagCategories && typeof config.tagCategories === 'object' ? config.tagCategories : {};
     if (!Array.isArray(config.sourceFolders)) config.sourceFolders = [];
     if (!CONTENT_RATINGS.has(config.defaultContentRating)) config.defaultContentRating = 'safe';
+    if (config.backend !== 'json' && config.backend !== 'sqlite') config.backend = 'json';
+    if (config.backend === 'sqlite' && !DatabaseSync) {
+      return sendJson(res, 400, { error: 'SQLite backend needs Node.js 22.5 or newer' });
+    }
+    if (config.backend !== prevBackend) {
+      // Move all current data into the newly selected store so nothing is lost.
+      if (config.backend === 'sqlite') {
+        openDatabase();
+        sqliteWriteAll();
+      } else {
+        if (db) { try { db.close(); } catch { /* ignore */ } db = null; }
+        await writeJson(DATA_FILE, { items, collections, wiki });
+      }
+    }
     await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
     await saveConfig();
     return sendJson(res, 200, { ok: true, config });
+  }
+
+  if (pathname === '/api/backup' && method === 'GET') {
+    // Built from memory so downloads work on either storage backend.
+    const payload = JSON.stringify({ items, collections, wiki }, null, 2);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="archive-backup-${fileStamp()}.json"`,
+      'Content-Length': Buffer.byteLength(payload),
+      'Cache-Control': 'no-store',
+    });
+    return res.end(payload);
+  }
+
+  if (pathname === '/api/backups' && method === 'GET') {
+    let names = [];
+    try { names = (await fsp.readdir(BACKUP_DIR)).filter((f) => BACKUP_NAME_RE.test(f)).sort().reverse(); }
+    catch { /* no backups yet */ }
+    const backups = [];
+    for (const name of names) {
+      try {
+        const stat = await fsp.stat(path.join(BACKUP_DIR, name));
+        const when = parseBackupStamp(name);
+        backups.push({ name, size: stat.size, createdAt: when ? when.toISOString() : null });
+      } catch { /* skip unreadable entries */ }
+    }
+    return sendJson(res, 200, { backups });
+  }
+
+  if (pathname.startsWith('/api/backups/') && method === 'GET') {
+    const name = path.basename(decodeURIComponent(pathname.slice('/api/backups/'.length)));
+    if (!BACKUP_NAME_RE.test(name)) return sendJson(res, 400, { error: 'Invalid backup name' });
+    const full = path.join(BACKUP_DIR, name);
+    if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Backup not found' });
+    return sendDownload(res, full, name);
+  }
+
+  /* Duplicate report: byte-identical groups (SHA-256) and visually near
+     identical groups (dHash within NEAR_DUP_MAX_DISTANCE bits). */
+  if (pathname === '/api/duplicates' && method === 'GET') {
+    return sendJson(res, 200, findDuplicateGroups());
+  }
+
+  if (pathname === '/api/duplicates/scan' && method === 'POST') {
+    if (phashBusy) return sendJson(res, 409, { error: 'A fingerprint scan is already running' });
+    phashBusy = true;
+    try {
+      const result = await scanAllPhashes();
+      return sendJson(res, 200, { ok: true, ...result, missing: items.filter(phashSupported).length });
+    } finally {
+      phashBusy = false;
+    }
+  }
+
+  /* Metadata export — JSON snapshot or flat CSV for spreadsheets */
+  if (pathname === '/api/export' && method === 'GET') {
+    const format = (parsed.searchParams.get('format') || 'json').toLowerCase();
+    const stamp = fileStamp();
+    if (format === 'csv') {
+      const csv = itemsToCsv();
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="art-archive-items-${stamp}.csv"`,
+        'Content-Length': Buffer.byteLength(csv),
+        'Cache-Control': 'no-store',
+      });
+      return res.end(csv);
+    }
+    const payload = JSON.stringify({
+      app: 'art-archive', version: 1, exportedAt: new Date().toISOString(),
+      items, collections, wiki,
+    }, null, 2);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="art-archive-metadata-${stamp}.json"`,
+      'Content-Length': Buffer.byteLength(payload),
+      'Cache-Control': 'no-store',
+    });
+    return res.end(payload);
+  }
+
+  /* Metadata import — merges an exported JSON file into the archive.
+     Files on disk are never touched; matching ids get their metadata
+     refreshed, unknown ids are adopted when their file still exists. */
+  if (pathname === '/api/import-metadata' && method === 'POST') {
+    const body = await readJsonBody(req, 64 * 1024 * 1024);
+    const incomingItems = Array.isArray(body.items) ? body.items : (Array.isArray(body) ? body : []);
+    const incomingCollections = Array.isArray(body.collections) ? body.collections : [];
+    const incomingWiki = Array.isArray(body.wiki) ? body.wiki : [];
+    if (!incomingItems.length && !incomingCollections.length && !incomingWiki.length) {
+      return sendJson(res, 400, { error: 'No items, collections or wiki entries found in the file' });
+    }
+    const root = resolveArchiveRoot();
+    const now = new Date().toISOString();
+    let itemsAdded = 0; let itemsUpdated = 0; let itemsSkipped = 0;
+    let collectionsAdded = 0; let collectionsUpdated = 0;
+    let wikiAdded = 0; let wikiUpdated = 0;
+    const adopted = [];
+
+    for (const incoming of incomingCollections) {
+      const name = String(incoming?.name || '').trim().slice(0, 100);
+      if (!name) continue;
+      const existing = incoming.id ? collections.find((c) => c.id === incoming.id) : null;
+      if (existing) {
+        existing.name = name;
+        existing.description = String(incoming.description || '').slice(0, 400);
+        collectionsUpdated += 1;
+      } else {
+        collections.push({
+          id: String(incoming.id || '') || crypto.randomUUID(),
+          name,
+          description: String(incoming.description || '').slice(0, 400),
+          createdAt: incoming.createdAt || now,
+        });
+        collectionsAdded += 1;
+      }
+    }
+
+    for (const incoming of incomingWiki) {
+      const name = String(incoming?.name || '').trim().slice(0, 120);
+      if (!name) continue;
+      const aliases = [];
+      for (const alias of Array.isArray(incoming.aliases) ? incoming.aliases : []) {
+        const value = String(alias ?? '').trim().replace(/^@/, '').slice(0, 80);
+        if (value && wikiKey(value) !== wikiKey(name) &&
+            !aliases.some((a) => wikiKey(a) === wikiKey(value))) aliases.push(value);
+      }
+      const links = [];
+      for (const link of Array.isArray(incoming.links) ? incoming.links : []) {
+        const url = String(link?.url ?? '').trim().slice(0, 500);
+        if (/^https?:\/\//i.test(url) && !links.some((l) => l.url === url)) {
+          links.push({ url, label: String(link?.label ?? '').trim().slice(0, 80) });
+        }
+      }
+      const implications = [];
+      for (const imp of Array.isArray(incoming.implications) ? incoming.implications : []) {
+        const value = String(imp ?? '').trim().slice(0, 80);
+        if (value && wikiKey(value) !== wikiKey(name) &&
+            !implications.some((t) => wikiKey(t) === wikiKey(value))) implications.push(value);
+      }
+      const existing = findWiki(name);
+      if (existing) {
+        let changed = false;
+        for (const alias of aliases) {
+          existing.aliases = existing.aliases || [];
+          if (!existing.aliases.some((a) => wikiKey(a) === wikiKey(alias))) {
+            existing.aliases.push(alias); changed = true;
+          }
+        }
+        for (const link of links) {
+          existing.links = existing.links || [];
+          if (!existing.links.some((l) => l.url === link.url)) {
+            existing.links.push(link); changed = true;
+          }
+        }
+        for (const imp of implications) {
+          existing.implications = existing.implications || [];
+          if (!existing.implications.some((t) => wikiKey(t) === wikiKey(imp))) {
+            existing.implications.push(imp); changed = true;
+          }
+        }
+        const notes = String(incoming.notes || '').slice(0, 4000);
+        if (notes && notes !== existing.notes) { existing.notes = notes; changed = true; }
+        if (changed) { existing.updatedAt = now; wikiUpdated += 1; }
+      } else {
+        wiki.push({
+          id: String(incoming.id || '') || crypto.randomUUID(),
+          name,
+          type: WIKI_TYPES.has(incoming.type) ? incoming.type : 'general',
+          aliases, links,
+          implications: implications.slice(0, 30),
+          notes: String(incoming.notes || '').slice(0, 4000),
+          auto: false, image: '', imageSource: '', avatarUrl: '',
+          createdAt: incoming.createdAt || now, updatedAt: now,
+        });
+        wikiAdded += 1;
+      }
+    }
+
+    for (const incoming of incomingItems) {
+      if (!incoming || typeof incoming !== 'object') { itemsSkipped += 1; continue; }
+      const existing = (incoming.id && items.find((i) => i.id === incoming.id)) ||
+        (incoming.path && items.find((i) => i.path === incoming.path)) || null;
+      if (existing) {
+        const merged = { ...existing };
+        for (const key of ['title', 'fandom', 'artist', 'rating', 'favorite', 'note',
+          'date', 'contentRating', 'sourceUrl', 'sourceHandle', 'sourceAuthor', 'sourceText']) {
+          if (incoming[key] !== undefined) merged[key] = incoming[key];
+        }
+        if (incoming.tags !== undefined) merged.tags = incoming.tags;
+        const before = JSON.stringify(existing);
+        Object.assign(existing, normalizeMeta(merged));
+        if (incoming.collectionIds !== undefined) {
+          existing.collectionIds = (Array.isArray(incoming.collectionIds) ? incoming.collectionIds : [])
+            .filter((cid) => collections.some((c) => c.id === cid));
+        }
+        if (JSON.stringify(existing) !== before) itemsUpdated += 1;
+        continue;
+      }
+      // Adopt a file that is already on disk but not tracked yet.
+      const stored = String(incoming.path || '').trim();
+      let full = '';
+      try { full = stored ? fromStoredPath(root, stored) : ''; } catch { full = ''; }
+      const stat = full ? await fsp.stat(full).catch(() => null) : null;
+      if (!stat || !stat.isFile()) { itemsSkipped += 1; continue; }
+      if (items.some((i) => i.path === toStoredPath(root, full))) { itemsSkipped += 1; continue; }
+      const ext = path.extname(full).toLowerCase();
+      const isVideo = VIDEO_EXT.has(ext);
+      const dims = isVideo ? null
+        : ((Number(incoming.width) > 0 && Number(incoming.height) > 0)
+            ? { width: Number(incoming.width), height: Number(incoming.height) }
+            : imageDimensions(full));
+      const record = {
+        id: String(incoming.id || '') || crypto.randomUUID(),
+        filename: safeSegment(path.basename(full), 'untitled') || 'untitled',
+        path: toStoredPath(root, full),
+        mime: MIME[ext] || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        kind: isVideo ? 'video' : 'image',
+        size: stat.size,
+        width: dims ? dims.width : 0,
+        height: dims ? dims.height : 0,
+        hash: String(incoming.hash || ''),
+        sourcePath: String(incoming.sourcePath || ''),
+        sourceUrl: String(incoming.sourceUrl || ''),
+        sourceHandle: String(incoming.sourceHandle || ''),
+        sourceAuthor: String(incoming.sourceAuthor || ''),
+        sourceText: String(incoming.sourceText || ''),
+        collectionIds: (Array.isArray(incoming.collectionIds) ? incoming.collectionIds : [])
+          .filter((cid) => collections.some((c) => c.id === cid)),
+        addedAt: incoming.addedAt || now,
+        ...normalizeMeta(incoming),
+        date: normalizeDate(incoming.date) || now,
+      };
+      items.unshift(record);
+      adopted.push(record);
+      itemsAdded += 1;
+    }
+
+    if (itemsAdded || itemsUpdated || collectionsAdded || collectionsUpdated || wikiAdded || wikiUpdated) {
+      await saveData();
+    }
+    if (adopted.length) { queueThumbs(adopted); queuePhashes(adopted); }
+    return sendJson(res, 200, {
+      ok: true, itemsAdded, itemsUpdated, itemsSkipped,
+      collectionsAdded, collectionsUpdated, wikiAdded, wikiUpdated,
+    });
   }
 
   if (pathname === '/api/reveal' && method === 'POST') {
@@ -1365,6 +2509,63 @@ async function handleApi(req, res, parsed) {
     if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'File missing' });
     exec(`explorer /select,"${full.replace(/"/g, '\\"')}"`);
     return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/find-source' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const item = items.find((i) => i.id === body.id);
+    if (!item) return sendJson(res, 404, { error: 'Item not found' });
+    if (item.kind !== 'image') return sendJson(res, 400, { error: 'Only images can be reverse-searched.' });
+    const useUrl = body.useUrl === true && item.sourceUrl;
+    let fileBuf = null;
+    if (!useUrl) {
+      const full = fromStoredPath(resolveArchiveRoot(), item.path);
+      if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'File missing' });
+      fileBuf = await fsp.readFile(full);
+    }
+    const form = new FormData();
+    if (useUrl) form.append('url', item.sourceUrl);
+    else form.append('file', new Blob([fileBuf], { type: item.mime || 'image/jpeg' }), item.filename);
+    form.append('output_type', '2');
+    form.append('numres', '6');
+    if (config.saucenaoApiKey) form.append('api_key', config.saucenaoApiKey);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    let json;
+    try {
+      const upstream = await fetch('https://saucenao.com/search.php', { method: 'POST', body: form, signal: controller.signal });
+      const text = await upstream.text();
+      try { json = JSON.parse(text); }
+      catch {
+        throw new Error(upstream.ok ? 'SauceNAO returned an unexpected response.' : `SauceNAO request failed (HTTP ${upstream.status}).`);
+      }
+    } catch (error) {
+      if (error.name === 'AbortError') throw new Error('SauceNAO did not respond within 30 seconds.');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    const results = (json.results || []).map((r) => {
+      const d = r.data || {};
+      return {
+        similarity: r.header?.similarity ?? null,
+        thumbnail: r.header?.thumbnail || '',
+        index: r.header?.index_name || '',
+        title: d.title || d.jp_name || '',
+        artist: d.artist || d.member_name || d.creator || d.twitter || '',
+        source: d.source || '',
+        character: d.character || '',
+        extUrl: d.ext_url || d.member_url || '',
+      };
+    });
+    if (!results.length && json.header?.message) return sendJson(res, 502, { error: json.header.message });
+    return sendJson(res, 200, {
+      ok: true,
+      resultsFound: json.header?.results_found ?? results.length,
+      shortRemaining: json.header?.short_remaining ?? null,
+      longRemaining: json.header?.long_remaining ?? null,
+      results,
+    });
   }
 
   return sendJson(res, 404, { error: 'Unknown endpoint' });
@@ -1380,6 +2581,8 @@ const server = http.createServer(async (req, res) => {
       if (configDirty) { await saveConfig(); configDirty = false; }
       return result;
     }
+    const thumbMatch = parsed.pathname.match(/^\/thumb\/([^/]+)$/);
+    if (thumbMatch) return serveThumb(req, res, thumbMatch[1]);
     if (parsed.pathname.startsWith('/media/')) return serveMedia(req, res, parsed.pathname);
     return serveStatic(req, res, parsed.pathname);
   } catch (error) {
@@ -1391,6 +2594,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 loadState()
+  .then(backfillDimensions)
   .then(() => server.listen(PORT, () => {
     console.log(`\n  Art Archive Dashboard`);
     console.log(`  Open:  http://localhost:${PORT}`);

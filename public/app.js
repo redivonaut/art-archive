@@ -84,6 +84,8 @@ function showModal(html, size = '') {
 function closeModal() {
   $('#modalRoot').innerHTML = '';
   state.acTag = null;
+  detailId = null;
+  detailGo = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -115,6 +117,7 @@ async function load() {
     state.stats = data.stats;
     state.collections = data.collections;
     state.wiki = data.wiki || [];
+    state.sqliteAvailable = data.sqliteAvailable !== false;
     render();
   } catch (error) {
     $('#content').innerHTML = `<div class="empty-state"><div class="empty-icon">⚠</div><h2>Could not load the archive</h2><p>${esc(error.message)}</p></div>`;
@@ -213,6 +216,7 @@ function renderBulkBar() {
       ${state.collections.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
     <button class="btn btn-sm" id="bulkAddCollection">Add</button>
     <button class="btn btn-sm" id="bulkFavorite">♥ Favorite</button>
+    <button class="btn btn-sm" id="bulkRename">✎ Rename</button>
     <button class="btn btn-sm btn-danger" id="bulkDelete">Delete</button>
     <button class="btn btn-sm" id="bulkClear">Clear</button>`;
   attachTagAutocomplete($('#bulkTagInput'));
@@ -246,6 +250,7 @@ function renderBulkBar() {
     run({ action: 'addToCollection', value: v });
   });
   $('#bulkFavorite').addEventListener('click', () => run({ action: 'setFavorite', value: true }));
+  $('#bulkRename').addEventListener('click', openRenameModal);
   $('#bulkDelete').addEventListener('click', async () => {
     if (!confirm(`Delete ${state.selection.size} entries from the archive? Files on disk are kept.`)) return;
     for (const id of ids) {
@@ -258,6 +263,67 @@ function renderBulkBar() {
     await load();
   });
   $('#bulkClear').addEventListener('click', () => { state.selection.clear(); render(); });
+}
+
+function openRenameModal() {
+  const ids = [...state.selection];
+  if (!ids.length) { toast('Select items first', 'error'); return; }
+  showModal(`
+    ${modalHead(`Rename ${ids.length} item${ids.length === 1 ? '' : 's'}`)}
+    <div class="modal-body">
+      <div class="field"><label for="renameTemplate">Filename template</label>
+        <input type="text" id="renameTemplate" value="{artist}_{title}.{ext}"></div>
+      <div class="field-hint">Tokens: <code>{artist}</code> <code>{title}</code> <code>{fandom}</code>
+        <code>{name}</code> <code>{filename}</code> <code>{ext}</code> <code>{tag}</code>
+        <code>{tags}</code> <code>{rating}</code> <code>{contentRating}</code> <code>{year}</code>
+        <code>{month}</code> <code>{day}</code> <code>{date}</code> <code>{id}</code>
+        <code>{type}</code>. Files stay in their current folder; name clashes get -1, -2 suffixes.</div>
+      <div class="rename-preview" id="renamePreview"><div class="field-hint">Run a preview first to see what would change.</div></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button>
+      <button class="btn" id="renamePreviewBtn">👁 Preview</button>
+      <button class="btn btn-primary" id="renameApplyBtn" disabled>Rename ${ids.length} item${ids.length === 1 ? '' : 's'}</button></div>`);
+
+  const previewBox = $('#renamePreview');
+  const applyBtn = $('#renameApplyBtn');
+  const runPreview = async (dryRun) => {
+    const button = $('#renamePreviewBtn'); button.disabled = true;
+    previewBox.innerHTML = '<div class="loading" style="padding:26px">Checking…</div>';
+    try {
+      const result = await api('/api/rename', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, template: $('#renameTemplate').value.trim(), dryRun }),
+      });
+      const rows = result.plans.map((p) => p.error
+        ? `<div class="rename-row err">⚠ ${esc(p.from || p.id)} — <em>${esc(p.error)}</em></div>`
+        : p.unchanged
+          ? `<div class="rename-row unchanged">${esc(p.from)} <span>(unchanged)</span></div>`
+          : `<div class="rename-row"><span class="old">${esc(p.from)}</span><span class="arrow">→</span><span class="new">${esc(p.to)}</span></div>`);
+      const changed = result.plans.filter((p) => !p.error && !p.unchanged).length;
+      previewBox.innerHTML = rows.join('') || '<div class="field-hint">Nothing to do.</div>';
+      applyBtn.disabled = dryRun ? !changed : false;
+    } catch (error) {
+      previewBox.innerHTML = `<div class="filter-empty">${esc(error.message)}</div>`;
+    } finally { button.disabled = false; }
+  };
+  $('#renamePreviewBtn').addEventListener('click', () => runPreview(true));
+  $('#renameTemplate').addEventListener('input', () => { applyBtn.disabled = true; });
+  applyBtn.addEventListener('click', async () => {
+    const template = $('#renameTemplate').value.trim();
+    if (!confirm(`Rename ${ids.length} file${ids.length === 1 ? '' : 's'} on disk to match "${template}"?`)) return;
+    applyBtn.disabled = true;
+    try {
+      const result = await api('/api/rename', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, template, dryRun: false }),
+      });
+      const failedNote = result.failed ? `, ${result.failed} failed` : '';
+      toast(`Renamed ${result.renamed}, unchanged ${result.unchanged}${failedNote}`, result.failed ? 'error' : 'success');
+      closeModal();
+      state.selection.clear();
+      await load();
+    } catch (error) { toast(error.message, 'error'); applyBtn.disabled = false; }
+  });
 }
 
 function renderContent() {
@@ -296,8 +362,10 @@ function thumbHtml(item) {
   if (item.kind === 'video') {
     return `<video src="${esc(url)}#t=0.1" muted preload="metadata" playsinline style="width:100%;height:100%;object-fit:cover"></video>`;
   }
-  return `<img loading="lazy" src="${esc(url)}" alt="${esc(item.title || item.filename)}"
-    onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=placeholder>▨</div>')">`;
+  /* Cached thumbnail first; if it is not ready (unsupported format, still
+     generating) fall back to the original file, then to a placeholder. */
+  return `<img loading="lazy" src="/thumb/${esc(item.id)}" data-fallback="${esc(url)}" alt="${esc(item.title || item.filename)}"
+    onerror="if(this.dataset.fallback){var u=this.dataset.fallback;this.dataset.fallback='';this.src=u}else{this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=placeholder>▨</div>')}">`;
 }
 
 function renderGrid() {
@@ -555,10 +623,57 @@ function applyAutocomplete(value) {
 /* Detail modal                                                        */
 /* ------------------------------------------------------------------ */
 
+let detailId = null;
+let detailGo = null;
+
+/* Danbooru/Hydrus-style tag implications. Wiki pages can list "implications"
+   — tags that should be suggested whenever this page's tag is present on an
+   item. These are pure suggestions: we never auto-apply them, the user clicks.
+   Matching is loose (case/underscore/@ insensitive), same as the server's
+   wikiKey, so "Artist_Name", "artist name" and "@artist_name" all agree. */
+function wikiKeyLoose(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/^@/, '').replace(/\s+/g, '_');
+}
+
+function wikiEntryForKey(key) {
+  if (!key) return null;
+  return (state.wiki || []).find((entry) => wikiKeyLoose(entry.name) === key ||
+    (entry.aliases || []).some((alias) => wikiKeyLoose(alias) === key)) || null;
+}
+
+/* Returns [{ tag, via }] — tags implied by the item's current artist/fandom/
+   tags that the item does not already carry. `via` names the source tag. */
+function suggestTagsForItem(item) {
+  const present = new Set([item.artist, item.fandom, ...(item.tags || [])]
+    .map(wikiKeyLoose).filter(Boolean));
+  const suggestions = [];
+  const seen = new Set();
+  const sources = [
+    { value: item.artist, label: 'artist' },
+    { value: item.fandom, label: 'series' },
+    ...(item.tags || []).map((tag) => ({ value: tag, label: 'tag' })),
+  ];
+  for (const source of sources) {
+    const key = wikiKeyLoose(source.value);
+    // Sources already on the item are exactly the ones we expand; only empty
+    // keys and already-present implications are filtered out (below).
+    if (!key) continue;
+    const entry = wikiEntryForKey(key);
+    for (const imp of entry?.implications || []) {
+      const impKey = wikiKeyLoose(imp);
+      if (!impKey || present.has(impKey) || seen.has(impKey) || impKey === key) continue;
+      seen.add(impKey);
+      suggestions.push({ tag: String(imp).trim(), via: source.value });
+    }
+  }
+  return suggestions;
+}
+
 function openDetail(id) {
   const index = state.items.findIndex((item) => item.id === id);
   if (index === -1) return;
   const item = state.items[index];
+  detailId = id;
   const url = mediaUrl(item.path);
   const media = item.kind === 'video'
     ? `<video src="${esc(url)}" controls playsinline></video>`
@@ -589,6 +704,7 @@ function openDetail(id) {
           <div class="field"><label for="dTags">Tags <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
             <input type="text" id="dTags" value="${esc((item.tags || []).join(', '))}" placeholder="character, ship, traditional"></div>
           <div class="card-tags" style="margin:-8px 0 14px">${tagChips(item.tags, 20)}</div>
+          <div id="suggestBox"></div>
           <div class="field"><label>Content rating</label>
             <div class="detail-rating" id="dContentRating">
               ${['safe', 'suggestive', 'explicit'].map((r) => `<button type="button" data-r="${r}" class="${r === contentRating ? 'on' : ''}">${r}</button>`).join('')}
@@ -616,12 +732,13 @@ function openDetail(id) {
           ` : ''}
           <div class="detail-section-title">FILE INFO</div>
           <div class="info-line"><span>File</span><span>${esc(item.filename)}</span></div>
-          <div class="info-line"><span>Size</span><span>${formatSize(item.size)}</span></div>
+          <div class="info-line"><span>Size</span><span>${formatSize(item.size)}${item.width && item.height ? ` · ${item.width}×${item.height}` : ''}</span></div>
           <div class="info-line"><span>Added</span><span>${formatDate(item.addedAt)}</span></div>
           <div class="detail-section-title">LOCATION ON DISK</div>
           <div class="path-box">${esc(state.config.archiveRoot || 'archive')}\\${esc(item.path.split('/').join('\\'))}</div>
           <div style="display:flex;gap:8px;margin-top:10px">
             <button class="btn btn-sm" id="revealBtn">📂 Show in folder</button>
+            ${item.kind === 'image' ? '<button class="btn btn-sm" id="findSourceBtn">🔎 Find source</button>' : ''}
             <label class="checkbox-row" style="margin:0"><input type="checkbox" id="deleteFile"> Delete file too</label>
           </div>
         </div>
@@ -633,6 +750,40 @@ function openDetail(id) {
     </div>`, 'wide');
 
   attachTagAutocomplete($('#dTags'));
+  /* Suggestion box: recomputed live from the form fields, driven by wiki
+     implication rules. Clicking a chip PATCHes just the tag list. */
+  const renderSuggestBox = () => {
+    const box = $('#suggestBox');
+    if (!box) return;
+    const draft = {
+      artist: $('#dArtist').value, fandom: $('#dFandom').value,
+      tags: $('#dTags').value.split(',').map((t) => t.trim()).filter(Boolean),
+    };
+    const suggestions = suggestTagsForItem(draft);
+    box.innerHTML = suggestions.length ? `
+      <div class="detail-section-title" style="margin-top:2px">SUGGESTED BY WIKI RULES</div>
+      <div class="card-tags" style="margin:-8px 0 14px">${suggestions.map((s) => `
+        <button type="button" class="tag-chip suggest" data-suggest-tag="${esc(s.tag)}" title="Suggested because of “${esc(s.via)}” — click to add">+ ${esc(s.tag)}</button>`).join('')}</div>` : '';
+    $$('[data-suggest-tag]', box).forEach((chip) => chip.addEventListener('click', async () => {
+      const tag = chip.dataset.suggestTag;
+      const current = $('#dTags').value.split(',').map((t) => t.trim()).filter(Boolean);
+      if (current.some((t) => t.toLowerCase() === tag.toLowerCase())) return;
+      const next = [...current, tag];
+      $('#dTags').value = next.join(', ');
+      try {
+        await api(`/api/items/${encodeURIComponent(id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tags: next }),
+        });
+        const live = state.items.find((i) => i.id === id);
+        if (live) live.tags = next;
+        renderSuggestBox();
+        toast(`Added “${tag}”`, 'success');
+      } catch (error) { toast(error.message, 'error'); }
+    }));
+  };
+  renderSuggestBox();
+  ['dArtist', 'dFandom', 'dTags'].forEach((fieldId) => $(`#${fieldId}`).addEventListener('input', renderSuggestBox));
   $('#dWikiBtn').addEventListener('click', () => openWikiByName($('#dArtist').value.trim(), 'artist'));
   $$('#dRating button').forEach((b) => b.addEventListener('click', () => {
     const value = Number(b.dataset.star);
@@ -696,12 +847,16 @@ function openDetail(id) {
     } catch (error) { toast(error.message, 'error'); }
   });
 
+  const findBtn = $('#findSourceBtn');
+  if (findBtn) findBtn.addEventListener('click', () => openFindSourceModal(item));
+
   const go = (offset) => {
     const next = index + offset;
     if (next >= 0 && next < state.items.length) openDetail(state.items[next].id);
   };
   $('#detailPrev').addEventListener('click', () => go(-1));
   $('#detailNext').addEventListener('click', () => go(1));
+  detailGo = go;
 }
 
 /* ------------------------------------------------------------------ */
@@ -872,6 +1027,65 @@ function openLinkImportModal() {
       await load();
     } catch (error) {
       toast(error.message, 'error'); button.disabled = false; button.textContent = 'Import';
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* URL import via external downloader (gallery-dl / yt-dlp)           */
+/* ------------------------------------------------------------------ */
+
+async function openUrlImportModal() {
+  let tools = { galleryDl: { found: false }, ytDlp: { found: false } };
+  try { tools = await api('/api/downloader'); } catch { /* detection failed: show install hint */ }
+  const galleryDl = tools.galleryDl || { found: false };
+  const ytDlp = tools.ytDlp || { found: false };
+  const anyFound = galleryDl.found || ytDlp.found;
+  const toolLine = (name, info) => info.found
+    ? `<div class="tool-status ok">✓ ${name} found${info.version ? ` (${esc(info.version)})` : ''}</div>`
+    : `<div class="tool-status miss">✗ ${name} not found on PATH</div>`;
+
+  showModal(`
+    ${modalHead('Import from a URL')}
+    <div class="modal-body">
+      ${anyFound ? '' : '<div class="field-hint" style="margin-bottom:10px">URL downloads are handed to an external tool — nothing extra is bundled with the archive. Install one of them, then reopen this dialog:</div>'}
+      ${toolLine('gallery-dl', galleryDl)}
+      ${toolLine('yt-dlp', ytDlp)}
+      ${anyFound ? `
+      <div class="field" style="margin-top:14px"><label for="uUrl">Link to download</label>
+        <input type="text" id="uUrl" placeholder="https://site.com/gallery/123" autocomplete="off"></div>
+      <div class="field"><label for="uTool">Tool</label><select id="uTool">
+        ${galleryDl.found ? '<option value="gallery-dl">gallery-dl — images, most sites</option>' : ''}
+        ${ytDlp.found ? '<option value="yt-dlp">yt-dlp — video sites</option>' : ''}
+      </select></div>
+      <div class="field-hint">Metadata sidecars are merged in when the tool writes them. The download runs on this machine; the archive stays local.</div>` : `
+      <div class="field-hint" style="margin-top:10px">gallery-dl: <code>pip install gallery-dl</code><br>yt-dlp: <code>pip install yt-dlp</code></div>`}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button>${anyFound ? '<button class="btn btn-primary" id="uGo">Download</button>' : ''}</div>`, 'small');
+
+  if (!anyFound) return;
+  $('#uGo').addEventListener('click', async () => {
+    const button = $('#uGo');
+    const url = $('#uUrl').value.trim();
+    if (!url) return toast('Paste a link first', 'error');
+    button.disabled = true; button.textContent = 'Downloading…';
+    $('#uUrl').disabled = true; $('#uTool').disabled = true;
+    try {
+      const result = await api('/api/import-url', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, tool: $('#uTool').value }),
+      });
+      closeModal();
+      const parts = [`Imported ${result.imported} file${result.imported === 1 ? '' : 's'}`];
+      if (result.duplicates) parts.push(`${result.duplicates} duplicate${result.duplicates === 1 ? '' : 's'} skipped`);
+      if (result.errors && result.errors.length) parts.push(`${result.errors.length} failed`);
+      toast(parts.join(', '), result.imported ? 'success' : 'error');
+      if (result.warning) toast(result.warning, 'error');
+      await load();
+    } catch (error) {
+      toast(error.message, 'error');
+      button.disabled = false; button.textContent = 'Download';
+      $('#uUrl').disabled = false; $('#uTool').disabled = false;
     }
   });
 }
@@ -1049,6 +1263,9 @@ async function openWiki(id = null, draft = null) {
       </div>
       <div class="field"><label for="wAliases">Other names / handles <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
         <input type="text" id="wAliases" value="${esc((entry.aliases || []).join(', '))}" placeholder="@handle, alternate name"></div>
+      <div class="field"><label for="wImplications">Tag implications <span style="text-transform:none;font-weight:400">(comma separated)</span></label>
+        <input type="text" id="wImplications" value="${esc((entry.implications || []).join(', '))}" placeholder="series name, related tag">
+        <div class="field-hint">When an item carries this tag, suggest these tags — never applied automatically.</div></div>
       <div class="field"><label for="wLinks">Links <span style="text-transform:none;font-weight:400">(one per line: URL | label)</span></label>
         <textarea id="wLinks" rows="2" placeholder="https://x.com/artist | Twitter/X">${esc((entry.links || []).map((link) => `${link.url}${link.label ? ` | ${link.label}` : ''}`).join('\n'))}</textarea></div>
       <div class="field"><label for="wNotes">Notes</label>
@@ -1098,6 +1315,7 @@ async function openWiki(id = null, draft = null) {
     const payload = {
       name: $('#wName').value.trim(), type: $('#wType').value,
       aliases: $('#wAliases').value.split(','), links: $('#wLinks').value,
+      implications: $('#wImplications').value.split(','),
       notes: $('#wNotes').value,
     };
     if (!payload.name) return toast('Enter a name', 'error');
@@ -1199,12 +1417,159 @@ function openSearchHelp() {
         <code>fav:yes</code><span>Favorites only</span>
         <code>collection:id</code><span>Items in a collection</span>
         <code>source:x.com</code><span>Source link, handle or author</span>
+        <code>after:2024-01-15</code><span>Added on or after a date (also <code>since:</code>)</span>
+        <code>before:2024-06-01</code><span>Added on or before a date (also <code>until:</code>)</span>
+        <code>size:&gt;5mb</code><span>File size with <code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code> (kb/mb/gb)</span>
         <code>-word</code><span>Exclude a tag or term</span>
         <code>"two words"</code><span>Search an exact phrase</span>
       </div>
-      <div class="field-hint" style="margin-top:16px">Combine freely, e.g. <code>series:sailor_moon char:sailor_moon -rating:e</code>. Plain words search titles, notes, filenames and tags.</div>
+      <div class="field-hint" style="margin-top:16px">Combine freely, e.g. <code>series:sailor_moon char:sailor_moon -rating:e</code> or <code>after:2024-01-01 size:&lt;10mb</code>. Plain words search titles, notes, filenames and tags.</div>
+      <div class="detail-section-title" style="margin-top:20px">KEYBOARD</div>
+      <div class="syntax-grid">
+        <code>/</code><span>Jump to the search box</span>
+        <code>← / →</code><span>Previous / next item (detail view)</span>
+        <code>F</code><span>Toggle favorite (detail view)</span>
+        <code>E</code><span>Show the file in its folder (detail view)</span>
+        <code>Del</code><span>Delete the entry (detail view)</span>
+        <code>Esc</code><span>Close any dialog</span>
+      </div>
     </div>
     <div class="modal-foot"><button class="btn btn-primary" data-close>Got it</button></div>`, 'small');
+}
+
+/* ------------------------------------------------------------------ */
+/* Duplicates report                                                   */
+/* ------------------------------------------------------------------ */
+
+async function openDuplicatesModal() {
+  showModal(`
+    ${modalHead('Duplicates')}
+    <div class="modal-body" id="dupBody"><div class="filter-empty">Checking…</div></div>
+    <div class="modal-foot">
+      <button class="btn" id="dupScanBtn" style="display:none">Fingerprint missing images</button>
+      <button class="btn btn-primary" data-close>Close</button>
+    </div>`, 'wide');
+  let data;
+  try { data = await api('/api/duplicates'); }
+  catch (e) {
+    $('#dupBody').innerHTML = `<div class="filter-empty">Could not load the duplicate report: ${esc(e.message)}</div>`;
+    return;
+  }
+  renderDupGroups(data);
+  $('#dupScanBtn').addEventListener('click', async () => {
+    const btn = $('#dupScanBtn');
+    btn.disabled = true; btn.textContent = 'Fingerprinting…';
+    try {
+      const r = await api('/api/duplicates/scan', { method: 'POST' });
+      data = await api('/api/duplicates');
+      renderDupGroups(data);
+      toast(`Fingerprinted ${r.scanned} image${r.scanned === 1 ? '' : 's'}`, 'success');
+    } catch (e) { toast(e.message, 'error'); }
+    finally { btn.disabled = false; btn.textContent = 'Fingerprint missing images'; }
+  });
+}
+
+function renderDupGroups(data) {
+  const scanBtn = $('#dupScanBtn');
+  if (scanBtn) scanBtn.style.display = data.missing ? '' : 'none';
+  const rows = (group) => group.items.map((it) => `
+    <div class="dup-row${it.id === group.keepId ? ' keep' : ''}">
+      <div class="dup-thumb">${thumbHtml(it)}</div>
+      <div class="dup-meta">
+        <button class="dup-name" data-dup-open="${esc(it.id)}" title="Open details">${esc(it.title || it.filename)}</button>
+        <div class="dup-sub">${esc(it.filename)} · ${formatSize(it.size)}${it.width ? ` · ${it.width}×${it.height}` : ''}</div>
+      </div>
+      ${it.id === group.keepId ? `<span class="dup-keep">keep · ${esc(group.keepReason)}</span>` : ''}
+    </div>`).join('');
+  const section = (title, hint, list) => (list.length
+    ? `<div class="dup-group"><div class="dup-group-head">${title}<span class="dup-count">${list.length}</span></div><div class="dup-group-hint">${hint}</div>${list.map(rows).join('')}</div>`
+    : '');
+  const html = section('Identical files', 'Byte-for-byte copies (same SHA-256 hash).', data.exact)
+    + section('Near duplicates', 'Visually near-identical images — re-encodes, resizes or small crops.', data.near);
+  $('#dupBody').innerHTML = html
+    || `<div class="dup-empty">No duplicates found${data.missing ? ` — ${data.missing} image${data.missing === 1 ? '' : 's'} still need fingerprinting; use “Fingerprint missing images”.` : '.'}</div>`;
+  $$('#dupBody [data-dup-open]').forEach((el) => el.addEventListener('click', () => {
+    const id = el.dataset.dupOpen;
+    if (!state.items.some((i) => i.id === id)) {
+      toast('That item is hidden by the current filter', 'error');
+      return;
+    }
+    openDetail(id);
+  }));
+}
+
+/* ------------------------------------------------------------------ */
+/* SauceNAO find-source                                                */
+/* ------------------------------------------------------------------ */
+
+function openFindSourceModal(item) {
+  showModal(`
+    ${modalHead('Send to SauceNAO?')}
+    <div class="modal-body">
+      <p style="margin:0 0 10px;line-height:1.5;color:var(--text)">
+        Art Archive will ask <strong>saucenao.com</strong> — a third-party reverse-image service —
+        where “${esc(item.title || item.filename)}” came from.</p>
+      <div class="info-line"><span>File</span><span>${esc(item.filename)}</span></div>
+      <div class="info-line"><span>Size</span><span>${formatSize(item.size)}${item.width && item.height ? ` · ${item.width}×${item.height}` : ''}</span></div>
+      ${item.sourceUrl ? `
+      <label class="checkbox-row" style="margin-top:12px">
+        <input type="checkbox" id="srcUseUrl"> Search by original link instead (no upload)
+      </label>
+      <div class="field-hint" style="margin:-4px 0 0 24px">${esc(item.sourceUrl)}</div>` : ''}
+      <div class="field-hint">The file leaves this machine and is handled under SauceNAO's terms.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn btn-primary" id="srcGo">🔎 Search SauceNAO</button>
+    </div>`, 'small');
+
+  $('#srcGo').addEventListener('click', async () => {
+    const useUrl = !!$('#srcUseUrl')?.checked;
+    const btn = $('#srcGo');
+    btn.disabled = true;
+    btn.textContent = 'Searching…';
+    try {
+      const data = await api('/api/find-source', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item.id, useUrl }),
+      });
+      closeModal();
+      openSourceResultsModal(item, data);
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = '🔎 Search SauceNAO';
+      toast(error.message, 'error');
+    }
+  });
+}
+
+function openSourceResultsModal(item, data) {
+  const rows = data.results.map((r) => `
+    <div class="src-row">
+      <div class="src-thumb">${r.thumbnail
+        ? `<img src="${esc(r.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none'">`
+        : '<div class="placeholder">▨</div>'}</div>
+      <div class="src-meta">
+        <div class="src-line1">
+          <span class="src-sim">${r.similarity != null ? `${Number(r.similarity).toFixed(1)}%` : '—'}</span>
+          <strong class="src-title">${esc(r.title || 'Untitled')}</strong>
+        </div>
+        <div class="src-sub">
+          ${r.artist ? `by ${esc(r.artist)} · ` : ''}${r.source ? `${esc(r.source)} · ` : ''}${r.index ? `${esc(r.index)}` : ''}
+        </div>
+        ${r.extUrl ? `<a class="src-link" href="${esc(r.extUrl)}" target="_blank" rel="noopener noreferrer">Open source ↗</a>` : ''}
+      </div>
+    </div>`).join('');
+  showModal(`
+    ${modalHead(`SauceNAO results — ${esc(item.filename)}`)}
+    <div class="modal-body">
+      <div class="field-hint" style="margin-bottom:10px">
+        ${data.resultsFound} match${data.resultsFound === 1 ? '' : 'es'} found${data.shortRemaining != null ? ` · ${data.shortRemaining} short API search${data.shortRemaining === 1 ? '' : 'es'} left today` : ''}.
+        Click a result to open the original post.
+      </div>
+      ${rows || '<div class="src-empty">No matches found on SauceNAO.</div>'}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Close</button></div>`, 'wide');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1213,6 +1578,7 @@ function openSearchHelp() {
 
 function openSettingsModal() {
   const c = state.config;
+  const sqliteOk = state.sqliteAvailable !== false;
   showModal(`
     ${modalHead('Settings')}
     <div class="modal-body">
@@ -1233,19 +1599,41 @@ function openSettingsModal() {
           <option value="skip" ${c.duplicateHandling !== 'rename' ? 'selected' : ''}>Skip exact duplicates</option>
           <option value="rename" ${c.duplicateHandling === 'rename' ? 'selected' : ''}>Keep both (rename)</option></select></div>
       </div>
+      <div class="field"><label for="sBackend">Storage backend</label>
+        <select id="sBackend">
+          <option value="json" ${c.backend !== 'sqlite' ? 'selected' : ''}>JSON file — data/archive.json</option>
+          <option value="sqlite" ${c.backend === 'sqlite' ? 'selected' : ''}${sqliteOk ? '' : ' disabled'}>SQLite database — data/archive.db${sqliteOk ? '' : ' (needs Node 22.5+)'}</option>
+        </select>
+        <div class="field-hint">Switching copies all current data to the new store. Automatic backups stay JSON either way.</div></div>
       <div class="field"><label for="sSources">Source folders <span style="text-transform:none;font-weight:400">(one per line, reference only)</span></label>
         <textarea id="sSources">${esc((c.sourceFolders || []).join('\n'))}</textarea></div>
+      <div class="field"><label for="sSauceKey">SauceNAO API key <span style="text-transform:none;font-weight:400">(optional)</span></label>
+        <input type="password" id="sSauceKey" value="${esc(c.saucenaoApiKey || '')}" autocomplete="off" placeholder="leave empty for anonymous search">
+        <div class="field-hint">Used by “Find source” in the details panel. Free key from saucenao.com/user.php?page=search-api; without it requests are anonymous and rate-limited.</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:16px;margin-top:8px">
         <button class="btn" id="tagManagerBtn">🏷 Tag categories</button>
         <button class="btn" id="collectionManagerBtn">◆ Collections</button>
         <button class="btn" id="reorganizeBtn">↻ Reorganize files</button>
+        <a class="btn" href="/api/backup" download>⬇ Download backup</a>
+        <a class="btn" href="/api/export?format=json" download>⬇ Export JSON</a>
+        <a class="btn" href="/api/export?format=csv" download>⬇ Export CSV</a>
+        <button class="btn" id="importMetaBtn">⬆ Import metadata</button>
+        <input type="file" id="importMetaFile" accept=".json,application/json" style="display:none">
       </div>
+      <div class="field-hint" id="backupLine" style="margin-top:8px"></div>
     </div>
     <div class="modal-foot"><button class="btn" data-close>Cancel</button><button class="btn btn-primary" id="saveSettings">Save settings</button></div>`, 'small');
 
   $('#sBrowse').addEventListener('click', () => openBrowserModal($('#sRoot').value));
   $('#tagManagerBtn').addEventListener('click', openTagManager);
   $('#collectionManagerBtn').addEventListener('click', openCollectionManager);
+  api('/api/backups').then(({ backups }) => {
+    const line = $('#backupLine');
+    if (!line) return;
+    line.textContent = backups.length
+      ? `${backups.length} automatic backup${backups.length === 1 ? '' : 's'} kept in data/backups (at most one per hour).`
+      : 'Automatic backups are written to data/backups on saves — at most one per hour, newest kept.';
+  }).catch(() => {});
   $('#saveSettings').addEventListener('click', async () => {
     try {
       const result = await api('/api/config', {
@@ -1254,7 +1642,9 @@ function openSettingsModal() {
           archiveRoot: $('#sRoot').value.trim(), organizeTemplate: $('#sTemplate').value.trim(),
           defaultFandom: $('#sFandom').value.trim(), defaultArtist: $('#sArtist').value.trim(),
           defaultContentRating: $('#sRatingDefault').value, duplicateHandling: $('#sDuplicates').value,
+          backend: $('#sBackend').value,
           sourceFolders: $('#sSources').value.split('\n').map((s) => s.trim()).filter(Boolean),
+          saucenaoApiKey: $('#sSauceKey').value.trim(),
         }),
       });
       state.config = result.config; closeModal(); toast('Settings saved', 'success'); await load();
@@ -1266,6 +1656,26 @@ function openSettingsModal() {
       const result = await api('/api/reorganize', { method: 'POST' });
       toast(`Moved ${result.moved} files`, 'success'); await load();
     } catch (error) { toast(error.message, 'error'); }
+  });
+  $('#importMetaBtn').addEventListener('click', () => $('#importMetaFile').click());
+  $('#importMetaFile').addEventListener('change', async () => {
+    const file = $('#importMetaFile').files[0];
+    if (!file) return;
+    if (!confirm('Merge metadata from this file? Matching items get their metadata refreshed, untracked files are adopted, and nothing on disk is moved or deleted.')) {
+      $('#importMetaFile').value = '';
+      return;
+    }
+    try {
+      const result = await api('/api/import-metadata', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: await file.text(),
+      });
+      toast(`Imported: ${result.itemsAdded} added, ${result.itemsUpdated} updated, ${result.itemsSkipped} skipped`, 'success');
+      closeModal();
+      await load();
+    } catch (error) { toast(error.message, 'error'); }
+    finally { $('#importMetaFile').value = ''; }
   });
 }
 
@@ -1346,6 +1756,7 @@ $('#selectModeBtn').addEventListener('click', () => {
   renderToolbar(); renderBulkBar(); renderContent();
 });
 $('#searchHelp').addEventListener('click', openSearchHelp);
+$('#openDuplicates').addEventListener('click', openDuplicatesModal);
 $('#addCollection').addEventListener('click', openCollectionManager);
 $('#manageTags').addEventListener('click', openTagManager);
 
@@ -1381,8 +1792,58 @@ $('#content').addEventListener('click', (event) => {
 $('#uploadBtn').addEventListener('click', openUploadModal);
 $('#folderImportBtn').addEventListener('click', () => openFolderImportModal());
 $('#linkImportBtn').addEventListener('click', openLinkImportModal);
+$('#urlImportBtn').addEventListener('click', openUrlImportModal);
 $('#openSettings').addEventListener('click', openSettingsModal);
 $('#mobileMenu').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeModal(); });
+async function toggleDetailFavorite() {
+  const box = $('#dFavorite');
+  if (!box || !detailId) return;
+  const next = !box.checked;
+  box.checked = next;
+  try {
+    await api('/api/favorite', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: detailId, value: next }) });
+    const item = state.items.find((i) => i.id === detailId);
+    if (item) item.favorite = next;
+    if (state.stats) state.stats.favorites = Math.max(0, (state.stats.favorites || 0) + (next ? 1 : -1));
+    renderNav(); renderToolbar(); renderContent();
+    toast(next ? 'Added to favorites' : 'Removed from favorites', 'success');
+  } catch (error) {
+    box.checked = !next;
+    toast(error.message, 'error');
+  }
+}
+
+async function revealDetailItem() {
+  if (!detailId) return;
+  try {
+    await api('/api/reveal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: detailId }) });
+  } catch (error) { toast(error.message, 'error'); }
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') { closeModal(); return; }
+  const target = event.target;
+  const typing = target instanceof HTMLElement
+    && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+  if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === '/') {
+    event.preventDefault();
+    const input = $('#searchInput');
+    input.focus();
+    input.select();
+    return;
+  }
+  if (!detailGo || !detailId) return;
+  if (event.key === 'ArrowLeft') { event.preventDefault(); detailGo(-1); return; }
+  if (event.key === 'ArrowRight') { event.preventDefault(); detailGo(1); return; }
+  const key = event.key.toLowerCase();
+  if (key === 'f') { toggleDetailFavorite(); return; }
+  if (key === 'e') { revealDetailItem(); return; }
+  if (event.key === 'Delete') {
+    event.preventDefault();
+    const deleteBtn = $('#deleteBtn');
+    if (deleteBtn) deleteBtn.click();
+  }
+});
 
 load();
