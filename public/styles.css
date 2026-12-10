@@ -123,6 +123,7 @@ button { cursor: pointer; }
   white-space: nowrap;
 }
 .btn:hover { background: var(--panel-2); }
+a.btn { color: inherit; text-decoration: none; }
 .btn-primary { background: linear-gradient(135deg, var(--accent), #7352f0); border-color: transparent; color: #fff; box-shadow: 0 6px 18px rgba(139,108,255,.25); }
 .btn-primary:hover { filter: brightness(1.12); }
 .btn-ghost { color: var(--muted); }

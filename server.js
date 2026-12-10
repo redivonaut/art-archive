@@ -17,6 +17,10 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'archive.json');
 const WIKI_IMAGE_DIR = path.join(DATA_DIR, 'wiki-images');
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUP_KEEP = 20;
+const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
+const BACKUP_NAME_RE = /^archive-\d{8}-\d{6}\.json$/;
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT = Number(process.env.PORT || 8787);
 const MAX_UPLOAD = 200 * 1024 * 1024;
@@ -90,10 +94,63 @@ async function loadState() {
 }
 
 const saveData = async () => {
+  await rotateBackup();
   await writeJson(DATA_FILE, { items, collections, wiki });
   if (configDirty) { await saveConfig(); configDirty = false; }
 };
 const saveConfig = () => writeJson(CONFIG_FILE, config);
+
+function fileStamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+/** Parse a backup filename's timestamp stamp (local time). */
+function parseBackupStamp(name) {
+  const m = String(name).match(/^archive-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})\.json$/);
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+}
+
+/**
+ * Keep up to BACKUP_KEEP timestamped copies of archive.json (at most one
+ * new copy per hour, so bulk editing does not flood the disk). Copies are
+ * taken *before* each save, so they always hold the previous state.
+ * The age of the newest backup is read from its filename stamp, not its
+ * mtime (copyFile on Windows preserves the source's mtime).
+ * Failures here must never break a save.
+ */
+async function rotateBackup() {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return;
+    await fsp.mkdir(BACKUP_DIR, { recursive: true });
+    const listBackups = async () => (await fsp.readdir(BACKUP_DIR))
+      .filter((f) => BACKUP_NAME_RE.test(f))
+      .sort();
+    const existing = await listBackups();
+    const latest = existing[existing.length - 1];
+    if (latest) {
+      const latestTime = parseBackupStamp(latest);
+      if (latestTime && Date.now() - latestTime.getTime() < BACKUP_MIN_GAP_MS) return;
+    }
+    await fsp.copyFile(DATA_FILE, path.join(BACKUP_DIR, `archive-${fileStamp()}.json`));
+    const all = await listBackups();
+    for (const stale of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
+      await fsp.unlink(path.join(BACKUP_DIR, stale)).catch(() => {});
+    }
+  } catch { /* backups are best-effort */ }
+}
+
+async function sendDownload(res, filePath, downloadName) {
+  const data = await fsp.readFile(filePath);
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="${downloadName}"`,
+    'Content-Length': data.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(data);
+}
 
 function resolveArchiveRoot() {
   return path.isAbsolute(config.archiveRoot)
@@ -1355,6 +1412,34 @@ async function handleApi(req, res, parsed) {
     await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
     await saveConfig();
     return sendJson(res, 200, { ok: true, config });
+  }
+
+  if (pathname === '/api/backup' && method === 'GET') {
+    if (!fs.existsSync(DATA_FILE)) return sendJson(res, 404, { error: 'No data file yet' });
+    return sendDownload(res, DATA_FILE, `archive-backup-${fileStamp()}.json`);
+  }
+
+  if (pathname === '/api/backups' && method === 'GET') {
+    let names = [];
+    try { names = (await fsp.readdir(BACKUP_DIR)).filter((f) => BACKUP_NAME_RE.test(f)).sort().reverse(); }
+    catch { /* no backups yet */ }
+    const backups = [];
+    for (const name of names) {
+      try {
+        const stat = await fsp.stat(path.join(BACKUP_DIR, name));
+        const when = parseBackupStamp(name);
+        backups.push({ name, size: stat.size, createdAt: when ? when.toISOString() : null });
+      } catch { /* skip unreadable entries */ }
+    }
+    return sendJson(res, 200, { backups });
+  }
+
+  if (pathname.startsWith('/api/backups/') && method === 'GET') {
+    const name = path.basename(decodeURIComponent(pathname.slice('/api/backups/'.length)));
+    if (!BACKUP_NAME_RE.test(name)) return sendJson(res, 400, { error: 'Invalid backup name' });
+    const full = path.join(BACKUP_DIR, name);
+    if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'Backup not found' });
+    return sendDownload(res, full, name);
   }
 
   if (pathname === '/api/reveal' && method === 'POST') {

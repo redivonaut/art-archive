@@ -1239,13 +1239,22 @@ function openSettingsModal() {
         <button class="btn" id="tagManagerBtn">🏷 Tag categories</button>
         <button class="btn" id="collectionManagerBtn">◆ Collections</button>
         <button class="btn" id="reorganizeBtn">↻ Reorganize files</button>
+        <a class="btn" href="/api/backup" download>⬇ Download backup</a>
       </div>
+      <div class="field-hint" id="backupLine" style="margin-top:8px"></div>
     </div>
     <div class="modal-foot"><button class="btn" data-close>Cancel</button><button class="btn btn-primary" id="saveSettings">Save settings</button></div>`, 'small');
 
   $('#sBrowse').addEventListener('click', () => openBrowserModal($('#sRoot').value));
   $('#tagManagerBtn').addEventListener('click', openTagManager);
   $('#collectionManagerBtn').addEventListener('click', openCollectionManager);
+  api('/api/backups').then(({ backups }) => {
+    const line = $('#backupLine');
+    if (!line) return;
+    line.textContent = backups.length
+      ? `${backups.length} automatic backup${backups.length === 1 ? '' : 's'} kept in data/backups (at most one per hour).`
+      : 'Automatic backups are written to data/backups on saves — at most one per hour, newest kept.';
+  }).catch(() => {});
   $('#saveSettings').addEventListener('click', async () => {
     try {
       const result = await api('/api/config', {
