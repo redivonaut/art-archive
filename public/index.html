@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Art Archive</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">✦</div>
+        <div>
+          <div class="brand-title">Art Archive</div>
+          <div class="brand-sub">tag-first, local-only</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-view="all"><span class="nav-icon">▦</span> All media <span class="nav-count" id="countAll">0</span></button>
+        <button class="nav-item" data-view="favorites"><span class="nav-icon">♥</span> Favorites <span class="nav-count" id="countFav">0</span></button>
+        <button class="nav-item" data-view="images"><span class="nav-icon">▧</span> Images <span class="nav-count" id="countImages">0</span></button>
+        <button class="nav-item" data-view="videos"><span class="nav-icon">▶</span> Videos <span class="nav-count" id="countVideos">0</span></button>
+        <button class="nav-item" data-view="wiki"><span class="nav-icon">📖</span> Wiki <span class="nav-count" id="countWiki">0</span></button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="section-head"><span>COLLECTIONS</span><button class="section-add" id="addCollection" title="New collection">＋</button></div>
+        <div class="filter-list" id="collectionList"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-head"><span>SERIES / COPYRIGHT</span></div>
+        <div class="filter-list" id="fandomList"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-head"><span>CHARACTERS</span></div>
+        <div class="filter-list" id="characterList"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-head"><span>ARTISTS</span></div>
+        <div class="filter-list" id="artistFilterList"></div>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="section-head"><span>GENERAL TAGS</span><button class="section-add" id="manageTags" title="Manage tag categories">⚙</button></div>
+        <div class="filter-list" id="tagList"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="settings-link" id="openSettings"><span>⚙</span> Settings</button>
+        <div class="storage-line" id="storageLine">Archive folder</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn mobile-menu" id="mobileMenu" title="Menu">☰</button>
+        <div class="search-wrap">
+          <span class="search-icon">⌕</span>
+          <input type="search" id="searchInput" placeholder='Search: char:sailor_moon artist:yume -rating:e "blue dress"' autocomplete="off" />
+          <button class="clear-search" id="clearSearch" title="Clear">×</button>
+          <div class="autocomplete" id="autocomplete"></div>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ghost" id="folderImportBtn" title="Import from a folder on this PC">📁 <span>Folder</span></button>
+          <button class="btn btn-ghost" id="linkImportBtn" title="Import from a Twitter/X post or image URL">🔗 <span>Link</span></button>
+          <button class="btn btn-primary" id="uploadBtn">＋ <span>Add media</span></button>
+        </div>
+      </header>
+
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <h1 id="pageTitle">All media</h1>
+          <span class="result-count" id="resultCount">0 items</span>
+          <button class="search-help" id="searchHelp" title="Search syntax">? syntax</button>
+        </div>
+        <div class="toolbar-right">
+          <select id="ratingFilter" class="select" title="Star rating">
+            <option value="0">Any stars</option><option value="1">★+</option><option value="2">★★+</option>
+            <option value="3">★★★+</option><option value="4">★★★★+</option><option value="5">★★★★★</option>
+          </select>
+          <select id="contentRatingFilter" class="select" title="Content rating">
+            <option value="">Any content</option><option value="safe">Safe</option>
+            <option value="suggestive">Suggestive</option><option value="explicit">Explicit</option>
+          </select>
+          <select id="sortSelect" class="select" title="Sort by">
+            <option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+            <option value="title">Title A–Z</option><option value="rating">Highest rated</option>
+            <option value="fandom">Series</option><option value="size">Largest file</option>
+          </select>
+          <div class="view-toggle">
+            <button class="view-btn active" data-layout="grid" title="Grid view">▦</button>
+            <button class="view-btn" data-layout="list" title="List view">☰</button>
+          </div>
+          <button class="btn btn-sm" id="selectModeBtn" title="Select multiple items">☑ Select</button>
+        </div>
+      </div>
+
+      <div class="active-filters" id="activeFilters"></div>
+      <div class="bulk-bar" id="bulkBar"></div>
+
+      <section class="content" id="content">
+        <div class="loading">Loading your archive…</div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot" class="toast-root"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

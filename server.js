@@ -1,0 +1,1400 @@
+'use strict';
+
+/**
+ * Art Archive Dashboard — a local, tag-first media archive.
+ * Zero dependencies. Run: node server.js  (or double-click start.bat)
+ */
+
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const crypto = require('crypto');
+const { exec } = require('child_process');
+
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DATA_DIR = path.join(ROOT, 'data');
+const DATA_FILE = path.join(DATA_DIR, 'archive.json');
+const WIKI_IMAGE_DIR = path.join(DATA_DIR, 'wiki-images');
+const CONFIG_FILE = path.join(ROOT, 'config.json');
+const PORT = Number(process.env.PORT || 8787);
+const MAX_UPLOAD = 200 * 1024 * 1024;
+
+const DEFAULT_CONFIG = {
+  archiveRoot: 'archive',
+  organizeTemplate: '{fandom}/{artist}/{filename}',
+  defaultFandom: 'Unsorted',
+  defaultArtist: 'Unknown',
+  sourceFolders: [],
+  duplicateHandling: 'skip',
+  tagCategories: {},
+  defaultContentRating: 'safe',
+};
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.bmp': 'image/bmp', '.avif': 'image/avif', '.mp4': 'video/mp4',
+  '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.mov': 'video/quicktime',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const IMAGE_EXT = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif']);
+const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov']);
+const MEDIA_EXT = new Set([...IMAGE_EXT, ...VIDEO_EXT]);
+const CATEGORIES = new Set(['artist', 'copyright', 'character', 'general']);
+const CONTENT_RATINGS = new Set(['safe', 'suggestive', 'explicit']);
+
+let config = { ...DEFAULT_CONFIG };
+let items = [];
+let collections = [];
+let wiki = [];
+let configDirty = false;
+
+const WIKI_TYPES = new Set(['artist', 'copyright', 'character', 'general']);
+
+/* ------------------------------------------------------------------ */
+/* Persistence                                                         */
+/* ------------------------------------------------------------------ */
+
+async function writeJson(file, value) {
+  const tmp = `${file}.tmp`;
+  await fsp.writeFile(tmp, JSON.stringify(value, null, 2), 'utf8');
+  await fsp.rename(tmp, file);
+}
+
+async function loadState() {
+  await fsp.mkdir(DATA_DIR, { recursive: true });
+  await fsp.mkdir(WIKI_IMAGE_DIR, { recursive: true });
+  try {
+    config = { ...DEFAULT_CONFIG, ...JSON.parse(await fsp.readFile(CONFIG_FILE, 'utf8')) };
+  } catch {
+    config = { ...DEFAULT_CONFIG };
+    await writeJson(CONFIG_FILE, config);
+  }
+  try {
+    const raw = JSON.parse(await fsp.readFile(DATA_FILE, 'utf8'));
+    if (Array.isArray(raw)) { items = raw; collections = []; wiki = []; }
+    else {
+      items = Array.isArray(raw.items) ? raw.items : [];
+      collections = Array.isArray(raw.collections) ? raw.collections : [];
+      wiki = Array.isArray(raw.wiki) ? raw.wiki : [];
+    }
+  } catch {
+    items = []; collections = []; wiki = [];
+  }
+  await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
+}
+
+const saveData = async () => {
+  await writeJson(DATA_FILE, { items, collections, wiki });
+  if (configDirty) { await saveConfig(); configDirty = false; }
+};
+const saveConfig = () => writeJson(CONFIG_FILE, config);
+
+function resolveArchiveRoot() {
+  return path.isAbsolute(config.archiveRoot)
+    ? path.resolve(config.archiveRoot)
+    : path.resolve(ROOT, config.archiveRoot);
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function sendJson(res, status, payload) {
+  const body = Buffer.from(JSON.stringify(payload));
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readBody(req, limit = 4 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) { reject(Object.assign(new Error('File too large'), { code: 'TOO_LARGE' })); req.destroy(); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req) {
+  const raw = await readBody(req);
+  if (!raw.length) return {};
+  try { return JSON.parse(raw.toString('utf8')); }
+  catch { throw Object.assign(new Error('Invalid JSON body'), { code: 'BAD_JSON' }); }
+}
+
+function safeSegment(input, fallback = '') {
+  let s = String(input ?? '').trim();
+  s = s.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_');
+  s = s.replace(/\s+/g, ' ').replace(/\.+$/g, '').trim();
+  if (s === '.' || s === '..') s = '';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)) s = `_${s}`;
+  return s.slice(0, 90) || fallback;
+}
+
+function tokensFor(meta, filename) {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const ext = path.extname(filename).replace('.', '').toLowerCase() || 'bin';
+  return {
+    filename: safeSegment(filename, `file.${ext}`),
+    name: safeSegment(path.parse(filename).name, 'file'),
+    ext,
+    fandom: safeSegment(meta.fandom, config.defaultFandom),
+    artist: safeSegment(meta.artist, config.defaultArtist),
+    title: safeSegment(meta.title, ''),
+    tag: safeSegment(meta.tags && meta.tags[0], ''),
+    tags: safeSegment((meta.tags || []).join('-'), ''),
+    rating: String(meta.rating || 0),
+    contentRating: meta.contentRating || config.defaultContentRating || 'safe',
+    year: String(d.getFullYear()), month: pad(d.getMonth() + 1), day: pad(d.getDate()),
+    date: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`,
+    type: VIDEO_EXT.has(`.${ext}`) ? 'Videos' : 'Images',
+  };
+}
+
+function relativePathFor(meta, filename) {
+  const tokens = tokensFor(meta, filename);
+  const template = config.organizeTemplate || DEFAULT_CONFIG.organizeTemplate;
+  const rel = template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(tokens, key) ? String(tokens[key]) : match);
+  const parts = rel.split(/[\\/]+/).map((part) => safeSegment(part)).filter(Boolean);
+  if (!parts.length) parts.push(tokens.fandom, 'file');
+  const last = parts[parts.length - 1];
+  if (!path.extname(last)) parts[parts.length - 1] = `${last || 'file'}.${tokens.ext}`;
+  return parts.join(path.sep);
+}
+
+function uniqueDestination(root, relative) {
+  const desired = path.join(root, relative);
+  if (!fs.existsSync(desired)) return desired;
+  const ext = path.extname(relative);
+  const base = ext ? relative.slice(0, -ext.length) : relative;
+  for (let i = 1; i < 100000; i += 1) {
+    const candidate = path.join(root, `${base}-${i}${ext}`);
+    if (!fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error('Could not find a free filename');
+}
+
+function toStoredPath(root, absolute) {
+  return path.relative(root, absolute).split(path.sep).join('/');
+}
+
+function fromStoredPath(root, stored) {
+  const full = path.resolve(root, String(stored).replace(/[\\/]+/g, path.sep));
+  if (!full.startsWith(root + path.sep) && full !== root) throw new Error('Path escapes archive root');
+  return full;
+}
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+
+/** Accept ISO strings, epoch numbers and Twitter's "Thu Jul 27 11:20:43 +0000 2023". */
+function normalizeDate(input) {
+  if (!input) return '';
+  if (typeof input === 'number') {
+    const d = new Date(input < 1e11 ? input * 1000 : input);
+    return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+  }
+  const raw = String(input).trim();
+  if (!raw) return '';
+  if (/^\d{10,13}$/.test(raw)) return normalizeDate(Number(raw));
+  let date = new Date(raw);
+  if (!Number.isNaN(date.getTime())) return date.toISOString();
+  const match = raw.match(/^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+([+-]\d{4})\s+(\d{4})$/);
+  if (match && MONTHS[match[1].toLowerCase()] !== undefined) {
+    const [, mon, day, hour, minute, second, offset, year] = match;
+    const pad = (n) => String(n).padStart(2, '0');
+    const sign = offset[0];
+    const iso = `${year}-${pad(MONTHS[mon.toLowerCase()] + 1)}-${pad(Number(day))}T${pad(Number(hour))}:${minute}:${second}${sign}${offset.slice(1, 3)}:${offset.slice(3)}`;
+    date = new Date(iso);
+    if (!Number.isNaN(date.getTime())) return date.toISOString();
+  }
+  return '';
+}
+
+function parseTags(raw) {
+  const aliases = { char: 'character', series: 'copyright', tag: 'general' };
+  const out = [];
+  for (const entry of Array.isArray(raw) ? raw : []) {
+    let tag = String(entry).trim();
+    const match = tag.match(/^(artist|char|character|series|copyright|general|tag):(.+)$/i);
+    if (match) {
+      const category = aliases[match[1].toLowerCase()] || match[1].toLowerCase();
+      if (CATEGORIES.has(category)) {
+        tag = match[2].trim();
+        config.tagCategories = config.tagCategories || {};
+        if (config.tagCategories[tag] !== category) {
+          config.tagCategories[tag] = category;
+          configDirty = true;
+        }
+      }
+    }
+    tag = safeSegment(tag).slice(0, 60);
+    if (tag) out.push(tag);
+  }
+  return [...new Set(out)].slice(0, 60);
+}
+
+function normalizeMeta(input = {}) {
+  return {
+    title: String(input.title ?? '').trim().slice(0, 200),
+    fandom: String(input.fandom ?? '').trim().slice(0, 120),
+    artist: String(input.artist ?? '').trim().slice(0, 120),
+    tags: parseTags(input.tags),
+    rating: Math.min(5, Math.max(0, Number(input.rating) || 0)),
+    favorite: Boolean(input.favorite),
+    note: String(input.note ?? '').slice(0, 4000),
+    date: normalizeDate(input.date),
+    contentRating: CONTENT_RATINGS.has(input.contentRating) ? input.contentRating : (config.defaultContentRating || 'safe'),
+  };
+}
+
+function makeItem(meta, filename, absolute, root, extra = {}) {
+  const ext = path.extname(filename).toLowerCase();
+  const now = new Date().toISOString();
+  return {
+    id: crypto.randomUUID(),
+    filename: path.basename(absolute),
+    path: toStoredPath(root, absolute),
+    mime: MIME[ext] || (VIDEO_EXT.has(ext) ? 'video/mp4' : 'image/jpeg'),
+    kind: VIDEO_EXT.has(ext) ? 'video' : 'image',
+    size: extra.size || 0,
+    hash: extra.hash || '',
+    sourcePath: extra.sourcePath || '',
+    sourceUrl: extra.sourceUrl || '',
+    sourceHandle: extra.sourceHandle || '',
+    sourceAuthor: extra.sourceAuthor || '',
+    sourceText: extra.sourceText || '',
+    collectionIds: [],
+    addedAt: now,
+    ...normalizeMeta(meta),
+    date: normalizeDate(extra.date) || normalizeDate(meta.date) || now,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Wiki entries                                                        */
+/* ------------------------------------------------------------------ */
+
+function wikiKey(value) {
+  return String(value ?? '').trim().toLowerCase().replace(/^@/, '').replace(/\s+/g, '_');
+}
+
+function findWiki(name) {
+  const key = wikiKey(name);
+  if (!key) return null;
+  return wiki.find((entry) => wikiKey(entry.name) === key ||
+    (entry.aliases || []).some((alias) => wikiKey(alias) === key)) || null;
+}
+
+function wikiItemCount(entry) {
+  const names = new Set([entry.name, ...(entry.aliases || [])].map(wikiKey).filter(Boolean));
+  return items.filter((item) => [item.artist, item.fandom, ...(item.tags || [])]
+    .some((value) => names.has(wikiKey(value)))).length;
+}
+
+function wikiWithCounts() {
+  return wiki.map((entry) => ({ ...entry, total: wikiItemCount(entry) }));
+}
+
+function ensureWiki(name, type, extra = {}) {
+  const canonical = String(name ?? '').trim().slice(0, 120);
+  if (!canonical || ['unknown', 'unsorted'].includes(canonical.toLowerCase())) return false;
+  if (findWiki(canonical)) return false;
+  const entry = {
+    id: crypto.randomUUID(),
+    name: canonical,
+    type: WIKI_TYPES.has(type) ? type : 'general',
+    aliases: [], links: [], notes: '', auto: true,
+    image: '', imageSource: '', avatarUrl: '',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  };
+  for (const alias of extra.aliases || []) {
+    const value = String(alias ?? '').trim().replace(/^@/, '').slice(0, 80);
+    if (value && wikiKey(value) !== wikiKey(canonical) &&
+        !(entry.aliases || []).some((a) => wikiKey(a) === wikiKey(value))) entry.aliases.push(value);
+  }
+  for (const link of extra.links || []) {
+    const url = String(link?.url ?? '').trim().slice(0, 500);
+    if (/^https?:\/\//i.test(url)) {
+      entry.links.push({ url, label: String(link.label ?? '').trim().slice(0, 80) });
+    }
+  }
+  if (entry.type === 'artist' && extra.avatarUrl) entry.avatarUrl = String(extra.avatarUrl).slice(0, 500);
+  wiki.push(entry);
+  return true;
+}
+
+function ensureWikiForItem(meta, extra = {}) {
+  const affected = [];
+  const touch = (name, type, options) => {
+    if (!name) return;
+    ensureWiki(name, type, options);
+    const entry = findWiki(name);
+    if (entry) affected.push(entry);
+  };
+  touch(meta.artist, 'artist', {
+    aliases: [extra.sourceHandle, extra.sourceAuthor].filter(Boolean),
+    avatarUrl: extra.avatarUrl,
+    links: extra.sourceUrl ? [{ url: extra.sourceUrl, label: extra.sourceHandle ? `@${extra.sourceHandle}` : 'Source' }] : [],
+  });
+  touch(meta.fandom, 'copyright');
+  for (const tag of meta.tags || []) {
+    const override = (config.tagCategories || {})[tag];
+    const type = override && WIKI_TYPES.has(override) ? override
+      : tag.toLowerCase() === String(meta.artist || '').toLowerCase() ? 'artist'
+      : tag.toLowerCase() === String(meta.fandom || '').toLowerCase() ? 'copyright'
+      : 'general';
+    touch(tag, type);
+  }
+  return affected;
+}
+
+function renameWikiReferences(oldName, newName) {
+  const oldKey = wikiKey(oldName);
+  if (!oldKey || oldKey === wikiKey(newName)) return;
+  for (const item of items) {
+    if (wikiKey(item.artist) === oldKey) item.artist = newName;
+    if (wikiKey(item.fandom) === oldKey) item.fandom = newName;
+    if (item.tags) item.tags = item.tags.map((tag) => wikiKey(tag) === oldKey ? newName : tag);
+  }
+  for (const [tag, category] of Object.entries(config.tagCategories || {})) {
+    if (wikiKey(tag) === oldKey) {
+      delete config.tagCategories[tag];
+      config.tagCategories[newName] = category;
+      configDirty = true;
+    }
+  }
+}
+
+function wikiRelatedItems(entry) {
+  const names = new Set([entry.name, ...(entry.aliases || [])].map(wikiKey).filter(Boolean));
+  return items.filter((item) => [item.artist, item.fandom, ...(item.tags || [])]
+    .some((value) => names.has(wikiKey(value))));
+}
+
+function pickWikiArtwork(entry) {
+  return wikiRelatedItems(entry)
+    .filter((item) => item.kind === 'image' && item.path)
+    .sort((a, b) => String(b.date || b.addedAt || '').localeCompare(String(a.date || a.addedAt || '')))[0] || null;
+}
+
+/* Wiki images are cached beside the metadata, independent of the archive root. */
+function wikiImageFile(entry) {
+  if (!entry || !entry.image) return null;
+  const name = path.basename(entry.image);
+  return /^[A-Za-z0-9_-]+\.[A-Za-z0-9]+$/.test(name) ? path.join(WIKI_IMAGE_DIR, name) : null;
+}
+
+function imageExtFrom(url, mime) {
+  const byMime = {
+    'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
+    'image/webp': '.webp', 'image/avif': '.avif', 'image/bmp': '.bmp',
+  };
+  if (mime && byMime[mime]) return byMime[mime];
+  try {
+    const ext = path.extname(new URL(url).pathname).toLowerCase();
+    if (['.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp'].includes(ext)) {
+      return ext === '.jpeg' ? '.jpg' : ext;
+    }
+  } catch { /* fall through */ }
+  return '.jpg';
+}
+
+async function writeWikiImage(entry, buffer, url, mime, source) {
+  if (!buffer || !buffer.length) throw new Error('The image is empty');
+  const old = wikiImageFile(entry);
+  const file = path.join(WIKI_IMAGE_DIR, `${entry.id}${imageExtFrom(url, mime)}`);
+  await fsp.writeFile(file, buffer);
+  entry.image = path.basename(file);
+  entry.imageSource = source;
+  entry.updatedAt = new Date().toISOString();
+  if (old && old !== file) await fsp.unlink(old).catch(() => {});
+  return entry;
+}
+
+async function wikiImageFromUrl(entry, rawUrl, source = 'url') {
+  const url = assertPublicUrl(rawUrl);
+  const remote = await fetchRemote(url, true);
+  if (!String(remote.mime || '').startsWith('image/')) throw new Error('That link does not point to an image');
+  return writeWikiImage(entry, remote.buffer, url.toString(), remote.mime, source);
+}
+
+async function wikiImageFromDataUrl(entry, dataUrl) {
+  const match = String(dataUrl || '').match(/^data:(image\/[A-Za-z0-9.+-]+);base64,(.+)$/i);
+  if (!match) throw new Error('Choose an image file');
+  const buffer = Buffer.from(match[2], 'base64');
+  return writeWikiImage(entry, buffer, '', match[1], 'manual');
+}
+
+async function wikiImageFromItem(entry, item) {
+  if (!item || !item.path || item.kind !== 'image') throw new Error('No usable artwork found for this page');
+  const buffer = await fsp.readFile(fromStoredPath(resolveArchiveRoot(), item.path));
+  return writeWikiImage(entry, buffer, item.path, '', 'artwork');
+}
+
+/* Twitter serves small avatars with a size suffix; strip it for the original. */
+function profileImageUrl(raw) {
+  const value = String(raw || '');
+  try {
+    const url = new URL(value);
+    if (url.hostname === 'pbs.twimg.com') {
+      url.pathname = url.pathname.replace(/_(?:normal|bigger|mini|[0-9]+x[0-9]+)(?=\.[A-Za-z0-9]+$)/i, '');
+    }
+    return url.toString();
+  } catch { return value; }
+}
+
+async function autoFillWikiImages(entries, extra = {}) {
+  let filled = 0;
+  for (const entry of entries || []) {
+    if (entry.image) continue;
+    let ok = false;
+    if (entry.type === 'artist' && extra.avatarUrl) {
+      ok = await wikiImageFromUrl(entry, profileImageUrl(extra.avatarUrl), 'avatar')
+        .then(() => true).catch(() => false);
+    }
+    if (!ok) {
+      const artwork = pickWikiArtwork(entry);
+      if (artwork) ok = await wikiImageFromItem(entry, artwork).then(() => true).catch(() => false);
+    }
+    if (ok) filled += 1;
+  }
+  return filled;
+}
+
+async function refreshWikiAvatar(entry, avatarUrl = '') {
+  let url = profileImageUrl(avatarUrl || entry.avatarUrl || '');
+  if (!url) {
+    for (const link of entry.links || []) {
+      try {
+        const parsed = assertPublicUrl(link.url);
+        if (!parseTweetUrl(parsed)) continue;
+        const info = await resolveLink(parsed);
+        if (info.avatarUrl) {
+          entry.avatarUrl = info.avatarUrl;
+          url = profileImageUrl(info.avatarUrl);
+          break;
+        }
+      } catch { /* try the next link */ }
+    }
+  }
+  if (!url) throw new Error('No Twitter/X source link with an avatar was found for this artist');
+  await wikiImageFromUrl(entry, url, 'avatar');
+  return entry;
+}
+
+function clearWikiImage(entry) {
+  const old = wikiImageFile(entry);
+  if (old) fsp.unlink(old).catch(() => {});
+  entry.image = '';
+  entry.imageSource = '';
+  return entry;
+}
+
+function applyWikiFields(entry, body) {
+  const aliasInput = Array.isArray(body.aliases) ? body.aliases : String(body.aliases || '').split(/[\n,]/);
+  entry.aliases = [...new Set(aliasInput.map((a) => String(a || '').trim().replace(/^@/, '').slice(0, 80))
+    .filter(Boolean))].filter((a) => wikiKey(a) !== wikiKey(entry.name)).slice(0, 30);
+  const linkInput = Array.isArray(body.links) ? body.links : String(body.links || '').split('\n');
+  entry.links = linkInput.map((line) => {
+    if (line && typeof line === 'object') return { url: String(line.url || '').trim(), label: String(line.label || '').trim() };
+    const [url, ...rest] = String(line || '').split('|');
+    return { url: url.trim(), label: rest.join('|').trim() };
+  }).filter((link) => /^https?:\/\//i.test(link.url)).slice(0, 20)
+    .map((link) => ({ url: link.url.slice(0, 500), label: link.label.slice(0, 80) }));
+  if (body.notes !== undefined) entry.notes = String(body.notes || '').slice(0, 8000);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tags & search                                                       */
+/* ------------------------------------------------------------------ */
+
+function categoryContext() {
+  const override = config.tagCategories || {};
+  const lowerOverride = {};
+  for (const [tag, category] of Object.entries(override)) lowerOverride[wikiKey(tag)] = category;
+  const artistSet = new Set();
+  const copyrightSet = new Set();
+  for (const item of items) {
+    if (item.artist) artistSet.add(wikiKey(item.artist));
+    if (item.fandom) copyrightSet.add(wikiKey(item.fandom));
+  }
+  for (const entry of wiki) {
+    const names = [entry.name, ...(entry.aliases || [])].map(wikiKey);
+    if (entry.type === 'artist') names.forEach((name) => artistSet.add(name));
+    if (entry.type === 'copyright') names.forEach((name) => copyrightSet.add(name));
+  }
+  return { lowerOverride, artistSet, copyrightSet };
+}
+
+function tagCategory(tag, ctx) {
+  const key = wikiKey(tag);
+  if (ctx.lowerOverride[key] && CATEGORIES.has(ctx.lowerOverride[key])) return ctx.lowerOverride[key];
+  const entry = findWiki(tag);
+  if (entry && WIKI_TYPES.has(entry.type)) return entry.type;
+  if (ctx.artistSet.has(key)) return 'artist';
+  if (ctx.copyrightSet.has(key)) return 'copyright';
+  return 'general';
+}
+
+function searchNames(value) {
+  const entry = findWiki(value);
+  return entry ? [wikiKey(entry.name), ...(entry.aliases || []).map(wikiKey)]
+    : [wikiKey(value)].filter(Boolean);
+}
+
+function tokenizeSearch(input) {
+  const result = [];
+  let i = 0;
+  const text = String(input || '');
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    if (i >= text.length) break;
+    let neg = false;
+    if (text[i] === '-') { neg = true; i += 1; }
+    let value = '';
+    if (text[i] === '"') {
+      i += 1;
+      while (i < text.length && text[i] !== '"') value += text[i++];
+      i += 1;
+    } else {
+      while (i < text.length && !/\s/.test(text[i])) value += text[i++];
+    }
+    const colon = value.indexOf(':');
+    if (colon > 0) result.push({ neg, key: value.slice(0, colon).toLowerCase(), value: value.slice(colon + 1).toLowerCase() });
+    else result.push({ neg, key: 'text', value: value.toLowerCase() });
+  }
+  return result;
+}
+
+function tokenMatches(item, token, ctx) {
+  const value = token.value;
+  if (!value) return true;
+  const names = searchNames(value);
+  const tags = (item.tags || []).map(wikiKey);
+  const hasTag = tags.some((tag) => names.includes(tag));
+  const inCategory = (category) => tags.some((tag) => names.includes(tag) && tagCategory(tag, ctx) === category);
+  const fieldMatches = (field) => names.includes(wikiKey(field));
+  const ratingAlias = { s: 'safe', safe: 'safe', q: 'suggestive', suggestive: 'suggestive', e: 'explicit', explicit: 'explicit' };
+
+  let match;
+  switch (token.key) {
+    case 'artist': case 'artisttag':
+      match = fieldMatches(item.artist) || inCategory('artist'); break;
+    case 'copyright': case 'series': case 'fandom': case 'copy':
+      match = fieldMatches(item.fandom) || inCategory('copyright'); break;
+    case 'character': case 'char':
+      match = inCategory('character'); break;
+    case 'general': case 'tag': case 'tags':
+      match = hasTag; break;
+    case 'rating': case 'contentrating':
+      match = item.contentRating === ratingAlias[value]; break;
+    case 'fav': case 'favorite':
+      match = Boolean(item.favorite) === ['yes', 'true', '1'].includes(value); break;
+    case 'collection': case 'pool': {
+      const id = value;
+      const name = collections.find((c) => c.id === id)?.name?.toLowerCase() || '';
+      match = (item.collectionIds || []).includes(id) || Boolean(name && name === value); break;
+    }
+    case 'source': case 'src': case 'handle':
+      match = String(item.sourceUrl || '').toLowerCase().includes(value) ||
+        String(item.sourceHandle || '').toLowerCase().includes(value) ||
+        String(item.sourceAuthor || '').toLowerCase().includes(value); break;
+    case 'type':
+      match = item.kind === value || String(item.mime || '').includes(value); break;
+    default: {
+      const haystack = [item.title, item.fandom, item.artist, item.note, item.filename,
+        item.sourceUrl, item.sourceHandle, item.sourceText, ...(item.tags || [])]
+        .join(' ').toLowerCase();
+      match = haystack.includes(value);
+    }
+  }
+  return token.neg ? !match : match;
+}
+
+function filterItems(query) {
+  const tokens = tokenizeSearch(query.get('q') || '');
+  const tag = query.get('tag') || '';
+  const fandom = query.get('fandom') || '';
+  const artist = query.get('artist') || '';
+  const character = query.get('character') || '';
+  const collection = query.get('collection') || '';
+  const fav = query.get('fav') === '1';
+  const minRating = Number(query.get('minRating') || 0);
+  const kind = query.get('kind') || '';
+  const contentRating = query.get('contentRating') || '';
+  const ctx = categoryContext();
+
+  let result = items.filter((item) => {
+    if (fav && !item.favorite) return false;
+    if (tag && !(item.tags || []).some((t) => searchNames(tag).includes(wikiKey(t)))) return false;
+    if (fandom && !searchNames(fandom).includes(wikiKey(item.fandom))) return false;
+    if (artist && !searchNames(artist).includes(wikiKey(item.artist))) return false;
+    if (character && !(item.tags || []).some((t) => tagCategory(t, ctx) === 'character' && searchNames(character).includes(wikiKey(t)))) return false;
+    if (collection && !(item.collectionIds || []).includes(collection)) return false;
+    if (minRating && (item.rating || 0) < minRating) return false;
+    if (kind && item.kind !== kind) return false;
+    if (contentRating && item.contentRating !== contentRating) return false;
+    if (tokens.length && !tokens.every((token) => tokenMatches(item, token, ctx))) return false;
+    return true;
+  });
+
+  const sort = query.get('sort') || 'newest';
+  result.sort((a, b) => {
+    if (sort === 'oldest') return a.addedAt.localeCompare(b.addedAt);
+    if (sort === 'title') return (a.title || a.filename).localeCompare(b.title || b.filename);
+    if (sort === 'rating') return (b.rating || 0) - (a.rating || 0);
+    if (sort === 'fandom') return (a.fandom || '').localeCompare(b.fandom || '') || a.addedAt.localeCompare(b.addedAt);
+    if (sort === 'size') return (b.size || 0) - (a.size || 0);
+    return b.addedAt.localeCompare(a.addedAt);
+  });
+  return result;
+}
+
+function statsFrom() {
+  const ctx = categoryContext();
+  const count = (key) => {
+    const map = new Map();
+    for (const item of items) map.set(item[key] || 'Untagged', (map.get(item[key] || 'Untagged') || 0) + 1);
+    return [...map.entries()].map(([name, total]) => ({ name, total }))
+      .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+  };
+  const tagMap = new Map();
+  for (const item of items) {
+    for (const tag of item.tags || []) {
+      const entry = tagMap.get(tag) || { name: tag, total: 0, category: tagCategory(tag, ctx) };
+      entry.total += 1;
+      tagMap.set(tag, entry);
+    }
+  }
+  const tags = [...tagMap.values()].sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+  const byCategory = (category) => tags.filter((t) => t.category === category);
+  const collectionTotals = collections.map((c) => ({
+    ...c, total: items.filter((i) => (i.collectionIds || []).includes(c.id)).length,
+  }));
+  return {
+    total: items.length,
+    favorites: items.filter((i) => i.favorite).length,
+    videos: items.filter((i) => i.kind === 'video').length,
+    contentRatings: {
+      safe: items.filter((i) => i.contentRating === 'safe').length,
+      suggestive: items.filter((i) => i.contentRating === 'suggestive').length,
+      explicit: items.filter((i) => i.contentRating === 'explicit').length,
+    },
+    fandoms: count('fandom'),
+    artists: count('artist'),
+    tags,
+    artistTags: byCategory('artist'),
+    copyrightTags: byCategory('copyright'),
+    characterTags: byCategory('character'),
+    generalTags: byCategory('general'),
+    collections: collectionTotals,
+  };
+}
+
+async function scanMediaFolder(dir, recursive, depth = 0, out = []) {
+  if (depth > 10) return out;
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) { if (recursive) await scanMediaFolder(full, recursive, depth + 1, out); }
+    else if (MEDIA_EXT.has(path.extname(entry.name).toLowerCase())) out.push(full);
+  }
+  return out;
+}
+
+function isDuplicate(buffer) {
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+  return { hash, duplicate: config.duplicateHandling === 'skip' && items.some((i) => i.hash === hash) };
+}
+
+/* ------------------------------------------------------------------ */
+/* Remote links (Twitter/X and direct image URLs)                      */
+/* ------------------------------------------------------------------ */
+
+const REMOTE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 ArtArchive/1.0';
+const REMOTE_TIMEOUT_MS = 25000;
+const MAX_REMOTE_BYTES = 120 * 1024 * 1024;
+const EXT_BY_MIME = {
+  'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp',
+  'image/avif': '.avif', 'image/bmp': '.bmp', 'video/mp4': '.mp4', 'video/webm': '.webm',
+  'video/quicktime': '.mov', 'video/x-matroska': '.mkv',
+};
+
+function assertPublicUrl(raw) {
+  let url;
+  try { url = new URL(String(raw).trim()); }
+  catch { throw new Error('That does not look like a valid URL'); }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Only http and https links are supported');
+  const host = url.hostname.toLowerCase();
+  if (host === 'localhost' || host === '::1' || host.endsWith('.localhost') || host.endsWith('.local') ||
+      /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+      /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) {
+    throw new Error('Local and private addresses are not allowed');
+  }
+  return url;
+}
+
+function decodeEntities(text) {
+  return String(text || '')
+    .replace(/&amp;/gi, '&').replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+}
+
+function htmlMeta(html, keys) {
+  for (const key of keys) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const a = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`, 'i'));
+    const b = html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`, 'i'));
+    const hit = a || b;
+    if (hit && hit[1]) return decodeEntities(hit[1]).trim();
+  }
+  return '';
+}
+
+function mediaUrlFor(image) {
+  try {
+    const u = new URL(image.url);
+    if (u.hostname === 'pbs.twimg.com' && u.searchParams.has('name')) u.searchParams.set('name', 'orig');
+    return u.toString();
+  } catch { return String(image.url); }
+}
+
+function parseTweetUrl(url) {
+  const host = url.hostname.toLowerCase().replace(/^www\./, '');
+  const status = url.pathname.match(/^\/([^/]+)\/status(?:es)?\/(\d+)/i);
+  if (status && /(^|\.)(twitter|x|fxtwitter|fixupx|vxtwitter|fixvx)\.com$/i.test(host)) {
+    const handle = decodeURIComponent(status[1]).replace(/^@/, '');
+    return { platform: 'twitter', handle, id: status[2], canonical: `https://x.com/${handle}/status/${status[2]}` };
+  }
+  const short = url.pathname.match(/^\/i\/(?:web|status)\/(\d+)/i);
+  if (short) return { platform: 'twitter', handle: '', id: short[1], canonical: `https://x.com/i/web/status/${short[1]}` };
+  return null;
+}
+
+async function fetchRemote(url, asBuffer = false) {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': REMOTE_UA,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    },
+    signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS),
+    redirect: 'follow',
+  });
+  if (!res.ok) throw new Error(`Remote site returned HTTP ${res.status}`);
+  if (!asBuffer) return await res.text();
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared > MAX_REMOTE_BYTES) throw new Error('Remote file is too large');
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (!buffer.length) throw new Error('Remote file is empty');
+  if (buffer.length > MAX_REMOTE_BYTES) throw new Error('Remote file is too large');
+  return { buffer, mime: (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() };
+}
+
+async function scrapePage(url) {
+  const html = await fetchRemote(url.toString());
+  const image = htmlMeta(html, ['og:image', 'twitter:image', 'twitter:image:src']);
+  const title = htmlMeta(html, ['og:title', 'twitter:title', 'title']);
+  const creator = htmlMeta(html, ['twitter:creator', 'article:author']).replace(/^@/, '');
+  const description = htmlMeta(html, ['og:description', 'twitter:description', 'description']);
+  const images = [];
+  if (image && !image.includes('/profile_images/')) images.push({ url: mediaUrlFor({ url: image }), kind: 'image', thumb: image });
+  return {
+    platform: 'web', sourceUrl: url.toString(), handle: creator, authorName: '',
+    text: description || title || '', postedAt: '', images,
+  };
+}
+
+async function resolveLink(raw) {
+  const url = assertPublicUrl(raw);
+  const tweet = parseTweetUrl(url);
+
+  if (tweet) {
+    const apiUrl = `https://api.fxtwitter.com/${encodeURIComponent(tweet.handle || 'i')}/status/${tweet.id}`;
+    let payload = null;
+    try {
+      const json = JSON.parse(await fetchRemote(apiUrl));
+      if (json.code === 200 && json.tweet) payload = json.tweet;
+    } catch { /* fall back to reading the page itself */ }
+
+    if (payload) {
+      const media = payload.media || {};
+      const images = [...(media.photos || []), ...(media.all || [])]
+        .filter((m) => m && m.url && (m.type === 'photo' || m.type === 'gif'))
+        .map((m) => ({
+          url: mediaUrlFor(m), kind: 'image', thumb: m.url,
+          width: m.width, height: m.height, alt: m.altText || '',
+        }));
+      const videos = (media.videos || []).filter((v) => v && v.url).map((v) => {
+        const formats = v.formats || [];
+        const best = formats.find((f) => f.container === 'mp4' && f.url) || formats[0];
+        return {
+          url: (best && best.url) || v.url, kind: 'video', thumb: v.thumbnail_url || '',
+          width: v.width, height: v.height, alt: '',
+        };
+      });
+      const seen = new Set();
+      const all = [];
+      for (const entry of [...images, ...videos]) {
+        if (seen.has(entry.url)) continue;
+        seen.add(entry.url);
+        all.push(entry);
+      }
+      return {
+        platform: 'twitter', sourceUrl: tweet.canonical,
+        handle: payload.author?.screen_name || tweet.handle || '',
+        authorName: payload.author?.name || '',
+        text: String(payload.text || ''), postedAt: payload.created_at || '',
+        images: all, resolver: 'fxtwitter',
+      };
+    }
+    try {
+      const scraped = await scrapePage(new URL(tweet.canonical));
+      return { ...scraped, platform: 'twitter', sourceUrl: tweet.canonical, resolver: 'page' };
+    } catch (error) {
+      throw new Error(`Could not load that post. ${error.message}`);
+    }
+  }
+
+  if (/\.(png|jpe?g|gif|webp|bmp|avif)(?:[?#]|$)/i.test(url.pathname + url.search)) {
+    return {
+      platform: 'image', sourceUrl: url.toString(), handle: '', authorName: '',
+      text: '', postedAt: '', images: [{ url: url.toString(), kind: 'image' }], resolver: 'direct',
+    };
+  }
+  const scraped = await scrapePage(url);
+  return { ...scraped, resolver: 'page' };
+}
+
+function fileNameForRemote(image) {
+  let name = image.kind === 'video' ? 'video' : 'image';
+  try {
+    const u = new URL(image.url);
+    const last = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
+    if (last) name = last;
+    const format = u.searchParams.get('format');
+    if (format && !path.extname(name)) name += `.${format.toLowerCase().replace(/[^a-z0-9]/gi, '')}`;
+  } catch { /* keep fallback name */ }
+  if (!path.extname(name)) name += EXT_BY_MIME[image.mime || ''] || (image.kind === 'video' ? '.mp4' : '.jpg');
+  if (name.length > 80) name = name.slice(-80);
+  return safeSegment(name, image.kind === 'video' ? 'video.mp4' : 'image.jpg');
+}
+
+/* ------------------------------------------------------------------ */
+/* Static files & media                                                */
+/* ------------------------------------------------------------------ */
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let full;
+  try { full = path.resolve(PUBLIC_DIR, decodeURIComponent(rel)); }
+  catch { return sendJson(res, 400, { error: 'Bad path' }); }
+  if (!full.startsWith(PUBLIC_DIR + path.sep) && full !== PUBLIC_DIR) return sendJson(res, 403, { error: 'Forbidden' });
+  fs.stat(full, (err, stat) => {
+    if (err || !stat.isFile()) return sendJson(res, 404, { error: 'Not found' });
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(full).toLowerCase()] || 'application/octet-stream',
+      'Content-Length': stat.size, 'Cache-Control': 'no-cache',
+    });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(full).pipe(res);
+  });
+}
+
+function serveMedia(req, res, pathname) {
+  let rel;
+  try { rel = decodeURIComponent(pathname.slice('/media/'.length)); }
+  catch { return sendJson(res, 400, { error: 'Bad path' }); }
+  let full;
+  try { full = fromStoredPath(resolveArchiveRoot(), rel); }
+  catch { return sendJson(res, 403, { error: 'Forbidden' }); }
+  fs.stat(full, (err, stat) => {
+    if (err || !stat.isFile()) return sendJson(res, 404, { error: 'Not found' });
+    const type = MIME[path.extname(full).toLowerCase()] || 'application/octet-stream';
+    const range = req.headers.range;
+    if (range && /^bytes=\d*-\d*$/.test(range)) {
+      const [rawStart, rawEnd] = range.replace('bytes=', '').split('-');
+      let start = rawStart ? parseInt(rawStart, 10) : 0;
+      let end = rawEnd ? parseInt(rawEnd, 10) : stat.size - 1;
+      if (start > end || start >= stat.size) { res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` }); return res.end(); }
+      end = Math.min(end, stat.size - 1);
+      res.writeHead(206, {
+        'Content-Type': type, 'Content-Length': end - start + 1,
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache',
+      });
+      if (req.method === 'HEAD') return res.end();
+      return fs.createReadStream(full, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache' });
+    if (req.method === 'HEAD') return res.end();
+    fs.createReadStream(full).pipe(res);
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* API                                                                 */
+/* ------------------------------------------------------------------ */
+
+async function handleApi(req, res, parsed) {
+  const pathname = parsed.pathname;
+  const method = req.method;
+
+  if (pathname === '/api/state' && method === 'GET') {
+    return sendJson(res, 200, {
+      config, items: filterItems(parsed.searchParams), stats: statsFrom(), collections,
+      wiki: wikiWithCounts(),
+    });
+  }
+
+  /* Browser upload */
+  if (pathname === '/api/import' && method === 'POST') {
+    const q = parsed.searchParams;
+    const filename = safeSegment(path.basename(q.get('filename') || 'untitled'), 'untitled') || 'untitled';
+    const buffer = await readBody(req, MAX_UPLOAD);
+    if (!buffer.length) return sendJson(res, 400, { error: 'Empty file' });
+    const dup = isDuplicate(buffer);
+    if (dup.duplicate) return sendJson(res, 200, { ok: true, duplicate: true, filename });
+    const meta = normalizeMeta({
+      title: q.get('title') || path.parse(filename).name,
+      fandom: q.get('fandom'), artist: q.get('artist'), tags: (q.get('tags') || '').split(','),
+      rating: q.get('rating'), favorite: q.get('favorite') === '1', note: q.get('note'),
+      contentRating: q.get('contentRating'),
+    });
+    const root = resolveArchiveRoot();
+    const full = uniqueDestination(root, relativePathFor(meta, filename));
+    await fsp.mkdir(path.dirname(full), { recursive: true });
+    await fsp.writeFile(full, buffer);
+    const item = makeItem(meta, filename, full, root, { size: buffer.length, hash: dup.hash });
+    items.unshift(item);
+    ensureWikiForItem(meta);
+    await saveData();
+    return sendJson(res, 200, { ok: true, item, duplicate: false });
+  }
+
+  /* Folder import */
+  if (pathname === '/api/import-folder' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const source = String(body.path || '').trim();
+    if (!source) return sendJson(res, 400, { error: 'No folder path given' });
+    const stat = await fsp.stat(source).catch(() => null);
+    if (!stat || !stat.isDirectory()) return sendJson(res, 400, { error: 'Folder not found' });
+    const files = await scanMediaFolder(source, body.recursive !== false);
+    const root = resolveArchiveRoot();
+    const metaBase = normalizeMeta(body);
+    const imported = [];
+    const errors = [];
+    let skipped = 0;
+    let duplicates = 0;
+    for (const file of files) {
+      if (items.some((i) => i.sourcePath === file)) { skipped += 1; continue; }
+      try {
+        const content = await fsp.readFile(file);
+        const dup = isDuplicate(content);
+        if (dup.duplicate) { duplicates += 1; continue; }
+        const segments = path.relative(source, path.dirname(file)).split(path.sep).filter(Boolean);
+        const seriesFromFolder = segments.length >= 2 ? segments[0] : path.basename(source);
+        const artistFromFolder = segments.length >= 2 ? segments[1] : '';
+        const filename = safeSegment(path.basename(file), 'untitled') || 'untitled';
+        const meta = {
+          ...metaBase,
+          title: metaBase.title || path.parse(filename).name,
+          fandom: metaBase.fandom || seriesFromFolder,
+          artist: metaBase.artist || artistFromFolder,
+        };
+        const full = uniqueDestination(root, relativePathFor(meta, filename));
+        await fsp.mkdir(path.dirname(full), { recursive: true });
+        const fileStat = await fsp.stat(file);
+        if (body.move === true) {
+          await fsp.rename(file, full).catch(async () => { await fsp.copyFile(file, full); await fsp.unlink(file); });
+        } else await fsp.copyFile(file, full);
+        const item = makeItem(meta, filename, full, root, {
+          size: fileStat.size, sourcePath: file, hash: dup.hash,
+        });
+        items.unshift(item);
+        ensureWikiForItem(meta);
+        imported.push(item);
+      } catch (error) { errors.push({ file, error: error.message }); }
+    }
+    if (imported.length) await saveData();
+    return sendJson(res, 200, { ok: true, imported: imported.length, skipped, duplicates, errors });
+  }
+
+  /* Resolve a link without importing it (for the preview step) */
+  if (pathname === '/api/link/preview' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const info = await resolveLink(body.url);
+    return sendJson(res, 200, { ok: true, ...info });
+  }
+
+  /* Import images/videos from a link, keeping the source URL and artist handle */
+  if (pathname === '/api/link/import' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const info = await resolveLink(body.url);
+    const selected = Array.isArray(body.images) ? new Set(body.images.map(String)) : null;
+    const chosen = selected
+      ? info.images.filter((image) => selected.has(image.url))
+      : info.images.slice();
+    if (!chosen.length) return sendJson(res, 400, { error: 'No images or videos were found in that link' });
+
+    const metaBase = normalizeMeta({
+      title: body.title || String(info.text || '').replace(/\s+/g, ' ').slice(0, 120),
+      fandom: body.fandom || config.defaultFandom,
+      artist: body.artist || (info.handle ? `@${info.handle}` : ''),
+      tags: Array.isArray(body.tags) ? body.tags : String(body.tags || '').split(','),
+      rating: body.rating, favorite: body.favorite, note: body.note,
+      contentRating: body.contentRating,
+    });
+
+    const root = resolveArchiveRoot();
+    const imported = [];
+    const errors = [];
+    let duplicates = 0;
+    for (let i = 0; i < chosen.length; i += 1) {
+      const image = chosen[i];
+      try {
+        assertPublicUrl(image.url);
+        const remote = await fetchRemote(image.url, true);
+        const dup = isDuplicate(remote.buffer);
+        if (dup.duplicate) { duplicates += 1; continue; }
+        const filename = fileNameForRemote({ ...image, mime: remote.mime });
+        const baseTitle = metaBase.title || path.parse(filename).name;
+        const meta = {
+          ...metaBase,
+          title: chosen.length > 1 ? `${baseTitle} (${i + 1}/${chosen.length})` : baseTitle,
+        };
+        const full = uniqueDestination(root, relativePathFor(meta, filename));
+        await fsp.mkdir(path.dirname(full), { recursive: true });
+        await fsp.writeFile(full, remote.buffer);
+        const item = makeItem(meta, filename, full, root, {
+          size: remote.buffer.length, hash: dup.hash,
+          sourceUrl: info.sourceUrl, sourceHandle: info.handle,
+          sourceAuthor: info.authorName, sourceText: String(info.text || '').slice(0, 2000),
+        });
+        items.unshift(item);
+        ensureWikiForItem(meta, {
+          sourceUrl: info.sourceUrl, sourceHandle: info.handle, sourceAuthor: info.authorName,
+        });
+        imported.push(item);
+      } catch (error) { errors.push({ url: image.url, error: error.message }); }
+    }
+    if (imported.length) await saveData();
+    return sendJson(res, 200, {
+      ok: true, imported: imported.length, duplicates, errors,
+      items: imported, sourceUrl: info.sourceUrl, handle: info.handle,
+    });
+  }
+
+  /* Local folder browser */
+  if (pathname === '/api/browse' && method === 'GET') {
+    const requested = (parsed.searchParams.get('path') || '').trim();
+    if (!requested) {
+      const letters = [];
+      for (const letter of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+        const rootPath = `${letter}:\\`;
+        if (fs.existsSync(rootPath)) letters.push({ name: rootPath, path: rootPath });
+      }
+      const drive = process.env.SystemDrive || 'C:';
+      return sendJson(res, 200, {
+        current: '', parent: null,
+        dirs: letters.length ? letters : [{ name: `${drive}\\`, path: `${drive}\\` }], files: [],
+      });
+    }
+    const stat = await fsp.stat(requested).catch(() => null);
+    if (!stat || !stat.isDirectory()) return sendJson(res, 400, { error: 'Folder not found' });
+    const entries = await fsp.readdir(requested, { withFileTypes: true });
+    const dirs = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => ({ name: e.name, path: path.join(requested, e.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const files = entries.filter((e) => e.isFile() && MEDIA_EXT.has(path.extname(e.name).toLowerCase()))
+      .map((e) => ({ name: e.name, path: path.join(requested, e.name) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const parent = path.dirname(requested) === requested ? null : path.dirname(requested);
+    return sendJson(res, 200, { current: requested, parent, dirs, files });
+  }
+
+  /* Tag categories */
+  if (pathname === '/api/tags/category' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    const tag = String(body.tag || '').trim();
+    if (!tag) return sendJson(res, 400, { error: 'No tag given' });
+    if (!CATEGORIES.has(body.category)) return sendJson(res, 400, { error: 'Unknown category' });
+    config.tagCategories = config.tagCategories || {};
+    config.tagCategories[tag] = body.category;
+    configDirty = true;
+    const wikiEntry = findWiki(tag);
+    if (wikiEntry) wikiEntry.type = body.category;
+    await saveData();
+    return sendJson(res, 200, { ok: true, category: body.category });
+  }
+
+  /* Wiki pages (artist / series / character / general tag entries) */
+  if (pathname === '/api/wiki' && method === 'GET') {
+    return sendJson(res, 200, { wiki: wikiWithCounts() });
+  }
+
+  if (pathname === '/api/wiki' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const name = String(body.name || '').trim().slice(0, 120);
+    if (!name) return sendJson(res, 400, { error: 'Wiki page needs a name' });
+    const existing = findWiki(name);
+    if (existing) return sendJson(res, 409, { error: `“${existing.name}” already has a wiki page`, entry: existing });
+    const entry = {
+      id: crypto.randomUUID(), name,
+      type: WIKI_TYPES.has(body.type) ? body.type : 'general',
+      aliases: [], links: [], notes: '', auto: false,
+      image: '', imageSource: '', avatarUrl: '',
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    };
+    applyWikiFields(entry, body);
+    wiki.push(entry);
+    await saveData();
+    return sendJson(res, 200, { ok: true, entry: { ...entry, total: 0 } });
+  }
+
+  const wikiMatch = pathname.match(/^\/api\/wiki\/([^/]+)$/);
+  if (wikiMatch) {
+    const id = decodeURIComponent(wikiMatch[1]);
+    const index = wiki.findIndex((entry) => entry.id === id);
+    if (index === -1) return sendJson(res, 404, { error: 'Wiki page not found' });
+    const entry = wiki[index];
+    if (method === 'GET') {
+      return sendJson(res, 200, { entry: { ...entry, total: wikiItemCount(entry) }, items: wikiRelatedItems(entry) });
+    }
+    if (method === 'PUT') {
+      const body = await readJsonBody(req);
+      const name = String(body.name ?? entry.name).trim().slice(0, 120) || entry.name;
+      const collision = findWiki(name);
+      if (collision && collision.id !== id) return sendJson(res, 409, { error: `“${collision.name}” already has a wiki page` });
+      if (name !== entry.name) renameWikiReferences(entry.name, name);
+      entry.name = name;
+      if (WIKI_TYPES.has(body.type)) entry.type = body.type;
+      applyWikiFields(entry, body);
+      entry.auto = false;
+      entry.updatedAt = new Date().toISOString();
+      await saveData();
+      return sendJson(res, 200, { ok: true, entry: { ...entry, total: wikiItemCount(entry) } });
+    }
+    if (method === 'DELETE') {
+      wiki.splice(index, 1);
+      await saveData();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  /* Collections / pools */
+  if (pathname === '/api/collections' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const name = String(body.name || '').trim();
+    if (!name) return sendJson(res, 400, { error: 'Collection needs a name' });
+    const collection = {
+      id: crypto.randomUUID(), name: name.slice(0, 100),
+      description: String(body.description || '').slice(0, 400),
+      createdAt: new Date().toISOString(),
+    };
+    collections.push(collection);
+    await saveData();
+    return sendJson(res, 200, { ok: true, collection });
+  }
+
+  const collectionMatch = pathname.match(/^\/api\/collections\/([^/]+)$/);
+  if (collectionMatch) {
+    const id = collectionMatch[1];
+    const index = collections.findIndex((c) => c.id === id);
+    if (index === -1) return sendJson(res, 404, { error: 'Collection not found' });
+    if (method === 'PATCH') {
+      const body = await readJsonBody(req);
+      if (body.name !== undefined) collections[index].name = String(body.name).trim().slice(0, 100) || collections[index].name;
+      if (body.description !== undefined) collections[index].description = String(body.description).slice(0, 400);
+      await saveData();
+      return sendJson(res, 200, { ok: true, collection: collections[index] });
+    }
+    if (method === 'DELETE') {
+      collections.splice(index, 1);
+      for (const item of items) item.collectionIds = (item.collectionIds || []).filter((cid) => cid !== id);
+      await saveData();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  if (pathname === '/api/collection-items' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const item = items.find((i) => i.id === body.itemId);
+    if (!item) return sendJson(res, 404, { error: 'Item not found' });
+    if (!collections.some((c) => c.id === body.collectionId)) return sendJson(res, 404, { error: 'Collection not found' });
+    item.collectionIds = item.collectionIds || [];
+    if (body.add === false) item.collectionIds = item.collectionIds.filter((id) => id !== body.collectionId);
+    else if (!item.collectionIds.includes(body.collectionId)) item.collectionIds.push(body.collectionId);
+    await saveData();
+    return sendJson(res, 200, { ok: true, collectionIds: item.collectionIds });
+  }
+
+  /* Bulk operations */
+  if (pathname === '/api/bulk' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const ids = new Set(Array.isArray(body.ids) ? body.ids : []);
+    let changed = 0;
+    for (const item of items) {
+      if (!ids.has(item.id)) continue;
+      changed += 1;
+      if (body.action === 'addTags') {
+        const extras = parseTags(String(body.value || '').split(','));
+        item.tags = [...new Set([...(item.tags || []), ...extras])].slice(0, 60);
+        ensureWikiForItem({ tags: extras });
+      } else if (body.action === 'removeTags') {
+        const removing = new Set(String(body.value || '').split(',').map((t) => t.trim().toLowerCase()));
+        item.tags = (item.tags || []).filter((t) => !removing.has(t.toLowerCase()));
+      } else if (body.action === 'setContentRating' && CONTENT_RATINGS.has(body.value)) {
+        item.contentRating = body.value;
+      } else if (body.action === 'setFavorite') {
+        item.favorite = Boolean(body.value);
+      } else if (body.action === 'setRating') {
+        item.rating = Math.min(5, Math.max(0, Number(body.value) || 0));
+      } else if (body.action === 'addToCollection' && collections.some((c) => c.id === body.value)) {
+        item.collectionIds = [...new Set([...(item.collectionIds || []), body.value])];
+      }
+    }
+    if (changed) await saveData();
+    return sendJson(res, 200, { ok: true, changed });
+  }
+
+  /* Single item */
+  const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
+  if (itemMatch) {
+    const id = itemMatch[1];
+    const index = items.findIndex((i) => i.id === id);
+    if (index === -1) return sendJson(res, 404, { error: 'Item not found' });
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = await readJsonBody(req);
+      const item = items[index];
+      const previousPath = item.path;
+      Object.assign(item, normalizeMeta({ ...item, ...body }));
+      ensureWikiForItem(item);
+      const root = resolveArchiveRoot();
+      const desiredRel = relativePathFor(item, item.filename);
+      if (desiredRel !== item.path) {
+        const oldFull = fromStoredPath(root, item.path);
+        const newFull = uniqueDestination(root, desiredRel);
+        await fsp.mkdir(path.dirname(newFull), { recursive: true });
+        await fsp.rename(oldFull, newFull);
+        item.path = toStoredPath(root, newFull);
+        item.filename = path.basename(newFull);
+      }
+      items[index] = item;
+      await saveData();
+      return sendJson(res, 200, { ok: true, item, moved: item.path !== previousPath });
+    }
+    if (method === 'DELETE') {
+      const body = await readJsonBody(req).catch(() => ({}));
+      if (body.deleteFile === true) {
+        const full = fromStoredPath(resolveArchiveRoot(), items[index].path);
+        await fsp.unlink(full).catch(() => {});
+      }
+      items.splice(index, 1);
+      await saveData();
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  if (pathname === '/api/favorite' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const item = items.find((i) => i.id === body.id);
+    if (!item) return sendJson(res, 404, { error: 'Item not found' });
+    item.favorite = body.value !== undefined ? Boolean(body.value) : !item.favorite;
+    await saveData();
+    return sendJson(res, 200, { ok: true, item });
+  }
+
+  if (pathname === '/api/reorganize' && method === 'POST') {
+    const root = resolveArchiveRoot();
+    let moved = 0;
+    const errors = [];
+    for (const item of items) {
+      try {
+        const desiredRel = relativePathFor(item, item.filename);
+        if (desiredRel === item.path) continue;
+        const oldFull = fromStoredPath(root, item.path);
+        if (!fs.existsSync(oldFull)) continue;
+        const newFull = uniqueDestination(root, desiredRel);
+        await fsp.mkdir(path.dirname(newFull), { recursive: true });
+        await fsp.rename(oldFull, newFull);
+        item.path = toStoredPath(root, newFull);
+        item.filename = path.basename(newFull);
+        moved += 1;
+      } catch (error) { errors.push({ id: item.id, error: error.message }); }
+    }
+    await saveData();
+    return sendJson(res, 200, { ok: true, moved, errors });
+  }
+
+  if (pathname === '/api/config' && method === 'PUT') {
+    const body = await readJsonBody(req);
+    config = { ...config, ...body };
+    config.archiveRoot = String(config.archiveRoot || 'archive');
+    config.organizeTemplate = String(config.organizeTemplate || DEFAULT_CONFIG.organizeTemplate);
+    config.defaultFandom = String(config.defaultFandom || 'Unsorted');
+    config.defaultArtist = String(config.defaultArtist || 'Unknown');
+    config.tagCategories = config.tagCategories && typeof config.tagCategories === 'object' ? config.tagCategories : {};
+    if (!Array.isArray(config.sourceFolders)) config.sourceFolders = [];
+    if (!CONTENT_RATINGS.has(config.defaultContentRating)) config.defaultContentRating = 'safe';
+    await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
+    await saveConfig();
+    return sendJson(res, 200, { ok: true, config });
+  }
+
+  if (pathname === '/api/reveal' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const item = items.find((i) => i.id === body.id);
+    if (!item) return sendJson(res, 404, { error: 'Item not found' });
+    const full = fromStoredPath(resolveArchiveRoot(), item.path);
+    if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'File missing' });
+    exec(`explorer /select,"${full.replace(/"/g, '\\"')}"`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  return sendJson(res, 404, { error: 'Unknown endpoint' });
+}
+
+const server = http.createServer(async (req, res) => {
+  let parsed;
+  try { parsed = new URL(req.url, `http://localhost:${PORT}`); }
+  catch { return sendJson(res, 400, { error: 'Bad URL' }); }
+  try {
+    if (parsed.pathname.startsWith('/api/')) {
+      const result = await handleApi(req, res, parsed);
+      if (configDirty) { await saveConfig(); configDirty = false; }
+      return result;
+    }
+    if (parsed.pathname.startsWith('/media/')) return serveMedia(req, res, parsed.pathname);
+    return serveStatic(req, res, parsed.pathname);
+  } catch (error) {
+    const status = error.code === 'TOO_LARGE' ? 413 : error.code === 'BAD_JSON' ? 400 : 500;
+    if (status === 500) console.error(error);
+    if (!res.headersSent) return sendJson(res, status, { error: error.message || 'Server error' });
+    res.end();
+  }
+});
+
+loadState()
+  .then(() => server.listen(PORT, () => {
+    console.log(`\n  Art Archive Dashboard`);
+    console.log(`  Open:  http://localhost:${PORT}`);
+    console.log(`  Files: ${resolveArchiveRoot()}`);
+    console.log(`  Items: ${items.length}\n`);
+  }))
+  .catch((error) => { console.error('Failed to start:', error); process.exit(1); });

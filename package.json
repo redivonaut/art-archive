@@ -1,0 +1,9 @@
+{
+  "name": "art-archive-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A local dashboard for archiving and organizing fan art on your HDD.",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

@@ -1,0 +1,13 @@
+# Runtime state — regenerated locally, not part of the app code
+config.json
+data/
+archive/
+
+# Dependencies (none currently, but keep it safe)
+node_modules/
+
+# OS / editor junk
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log
