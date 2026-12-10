@@ -363,7 +363,7 @@ function relativePathFor(meta, filename) {
   if (!parts.length) parts.push(tokens.fandom, 'file');
   const last = parts[parts.length - 1];
   if (!path.extname(last)) parts[parts.length - 1] = `${last || 'file'}.${tokens.ext}`;
-  return parts.join(path.sep);
+  return parts.join('/');
 }
 
 function uniqueDestination(root, relative) {
