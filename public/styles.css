@@ -495,3 +495,43 @@ a.btn { color: inherit; text-decoration: none; }
 }
 .wiki-gallery-item img, .wiki-gallery-item video { width: 100%; height: 100%; object-fit: cover; display: block; }
 .wiki-gallery-item:hover { border-color: var(--accent-2); }
+
+/* Duplicates report */
+.dup-group { margin-bottom: 22px; }
+.dup-group-head {
+  display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700;
+  letter-spacing: .06em; text-transform: uppercase; color: var(--text); margin-bottom: 3px;
+}
+.dup-count {
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  border-radius: 20px; font-size: 10px; padding: 1px 8px; font-weight: 600;
+}
+.dup-group-hint { font-size: 11px; color: var(--muted-2); margin-bottom: 9px; }
+.dup-row {
+  display: flex; align-items: center; gap: 12px; padding: 8px 10px; margin-bottom: 6px;
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+}
+.dup-row.keep { border-color: rgba(139,108,255,.45); background: rgba(139,108,255,.07); }
+.dup-thumb {
+  width: 58px; height: 58px; flex-shrink: 0; overflow: hidden; border-radius: 7px;
+  background: var(--panel); border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center;
+}
+.dup-thumb img, .dup-thumb video { width: 100%; height: 100%; object-fit: cover; display: block; }
+.dup-thumb .placeholder { font-size: 20px; color: var(--muted-2); }
+.dup-meta { min-width: 0; flex: 1; }
+.dup-name {
+  display: block; max-width: 100%; background: none; border: 0; padding: 0; cursor: pointer;
+  color: var(--text); font: inherit; font-weight: 600; font-size: 13px; text-align: left;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dup-name:hover { color: var(--accent); text-decoration: underline; }
+.dup-sub {
+  font-size: 11px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dup-keep {
+  flex-shrink: 0; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  color: #c7b8ff; background: rgba(139,108,255,.14); border: 1px solid rgba(139,108,255,.35);
+  border-radius: 20px; padding: 3px 10px;
+}
+.dup-empty { color: var(--muted-2); font-size: 12px; font-style: italic; padding: 6px 2px; }

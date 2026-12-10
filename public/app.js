@@ -1434,6 +1434,67 @@ function openSearchHelp() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Duplicates report                                                   */
+/* ------------------------------------------------------------------ */
+
+async function openDuplicatesModal() {
+  showModal(`
+    ${modalHead('Duplicates')}
+    <div class="modal-body" id="dupBody"><div class="filter-empty">Checking…</div></div>
+    <div class="modal-foot">
+      <button class="btn" id="dupScanBtn" style="display:none">Fingerprint missing images</button>
+      <button class="btn btn-primary" data-close>Close</button>
+    </div>`, 'wide');
+  let data;
+  try { data = await api('/api/duplicates'); }
+  catch (e) {
+    $('#dupBody').innerHTML = `<div class="filter-empty">Could not load the duplicate report: ${esc(e.message)}</div>`;
+    return;
+  }
+  renderDupGroups(data);
+  $('#dupScanBtn').addEventListener('click', async () => {
+    const btn = $('#dupScanBtn');
+    btn.disabled = true; btn.textContent = 'Fingerprinting…';
+    try {
+      const r = await api('/api/duplicates/scan', { method: 'POST' });
+      data = await api('/api/duplicates');
+      renderDupGroups(data);
+      toast(`Fingerprinted ${r.scanned} image${r.scanned === 1 ? '' : 's'}`, 'success');
+    } catch (e) { toast(e.message, 'error'); }
+    finally { btn.disabled = false; btn.textContent = 'Fingerprint missing images'; }
+  });
+}
+
+function renderDupGroups(data) {
+  const scanBtn = $('#dupScanBtn');
+  if (scanBtn) scanBtn.style.display = data.missing ? '' : 'none';
+  const rows = (group) => group.items.map((it) => `
+    <div class="dup-row${it.id === group.keepId ? ' keep' : ''}">
+      <div class="dup-thumb">${thumbHtml(it)}</div>
+      <div class="dup-meta">
+        <button class="dup-name" data-dup-open="${esc(it.id)}" title="Open details">${esc(it.title || it.filename)}</button>
+        <div class="dup-sub">${esc(it.filename)} · ${formatSize(it.size)}${it.width ? ` · ${it.width}×${it.height}` : ''}</div>
+      </div>
+      ${it.id === group.keepId ? `<span class="dup-keep">keep · ${esc(group.keepReason)}</span>` : ''}
+    </div>`).join('');
+  const section = (title, hint, list) => (list.length
+    ? `<div class="dup-group"><div class="dup-group-head">${title}<span class="dup-count">${list.length}</span></div><div class="dup-group-hint">${hint}</div>${list.map(rows).join('')}</div>`
+    : '');
+  const html = section('Identical files', 'Byte-for-byte copies (same SHA-256 hash).', data.exact)
+    + section('Near duplicates', 'Visually near-identical images — re-encodes, resizes or small crops.', data.near);
+  $('#dupBody').innerHTML = html
+    || `<div class="dup-empty">No duplicates found${data.missing ? ` — ${data.missing} image${data.missing === 1 ? '' : 's'} still need fingerprinting; use “Fingerprint missing images”.` : '.'}</div>`;
+  $$('#dupBody [data-dup-open]').forEach((el) => el.addEventListener('click', () => {
+    const id = el.dataset.dupOpen;
+    if (!state.items.some((i) => i.id === id)) {
+      toast('That item is hidden by the current filter', 'error');
+      return;
+    }
+    openDetail(id);
+  }));
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1613,6 +1674,7 @@ $('#selectModeBtn').addEventListener('click', () => {
   renderToolbar(); renderBulkBar(); renderContent();
 });
 $('#searchHelp').addEventListener('click', openSearchHelp);
+$('#openDuplicates').addEventListener('click', openDuplicatesModal);
 $('#addCollection').addEventListener('click', openCollectionManager);
 $('#manageTags').addEventListener('click', openTagManager);
 

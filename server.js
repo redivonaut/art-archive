@@ -24,6 +24,8 @@ const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
 const BACKUP_NAME_RE = /^archive-\d{8}-\d{6}\.json$/;
 const THUMB_DIR = path.join(DATA_DIR, 'thumbs');
 const THUMB_SCRIPT = path.join(ROOT, 'scripts', 'make-thumbs.ps1');
+const PHASH_DIR = path.join(DATA_DIR, 'phash');
+const PHASH_SCRIPT = path.join(ROOT, 'scripts', 'make-phash.ps1');
 const DOWNLOAD_DIR = path.join(DATA_DIR, 'downloads');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT = Number(process.env.PORT || 8787);
@@ -146,6 +148,7 @@ async function loadState() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(WIKI_IMAGE_DIR, { recursive: true });
   await fsp.mkdir(THUMB_DIR, { recursive: true });
+  await fsp.mkdir(PHASH_DIR, { recursive: true });
   try {
     config = { ...DEFAULT_CONFIG, ...JSON.parse(await fsp.readFile(CONFIG_FILE, 'utf8')) };
   } catch {
@@ -1357,6 +1360,198 @@ async function serveThumb(req, res, id) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Perceptual near-duplicates (dHash fingerprints)                     */
+/* ------------------------------------------------------------------ */
+
+/* Exact SHA-256 hashes (item.hash) only catch byte-identical files. To also
+   find re-encodes, resizes and small crops we compute a 64-bit dHash per
+   image with scripts/make-phash.ps1 (same zero-dependency .NET path as the
+   thumbnail script) and compare hashes by Hamming distance. Images within
+   NEAR_DUP_MAX_DISTANCE bits are reported as a "near duplicate" group. */
+const NEAR_DUP_MAX_DISTANCE = 8;
+const PHASH_RE = /^[0-9a-f]{16}$/;
+let phashBusy = false;
+
+function phashPathFor(id) {
+  return path.join(PHASH_DIR, `${id}.hash`);
+}
+
+function spawnPhashBatch(pairs) {
+  return new Promise((resolve) => {
+    if (!pairs.length || !fs.existsSync(PHASH_SCRIPT)) return resolve();
+    let child;
+    try {
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', PHASH_SCRIPT,
+        ...pairs.flatMap((pair) => [pair.src, pair.dst]),
+      ], { stdio: 'ignore', windowsHide: true });
+    } catch { return resolve(); }
+    child.on('error', () => resolve());
+    child.on('close', () => resolve());
+  });
+}
+
+function phashSupported(item) {
+  return item.kind === 'image' && !item.phash
+    && THUMB_SUPPORTED_EXT.has(path.extname(item.filename).toLowerCase());
+}
+
+/* Fingerprint freshly imported items in the background, same pattern as
+   queueThumbs: the import response stays fast and results appear shortly. */
+function queuePhashes(newItems) {
+  const pending = newItems.filter(phashSupported);
+  if (!pending.length) return;
+  const CHUNK = 12;
+  (async () => {
+    const root = resolveArchiveRoot();
+    let changed = false;
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      const jobs = [];
+      for (const item of chunk) {
+        try { jobs.push({ item, src: fromStoredPath(root, item.path) }); }
+        catch { /* unreadable path — skip */ }
+      }
+      if (jobs.length) {
+        await spawnPhashBatch(jobs.map((job) => ({ src: job.src, dst: phashPathFor(job.item.id) })));
+      }
+      for (const job of jobs) {
+        const file = phashPathFor(job.item.id);
+        const hex = (await fsp.readFile(file, 'utf8').catch(() => '')).trim().toLowerCase();
+        try { await fsp.unlink(file); } catch { /* already gone */ }
+        if (PHASH_RE.test(hex) && !job.item.phash) {
+          job.item.phash = hex;
+          changed = true;
+        }
+      }
+    }
+    if (changed) await saveData();
+  })().catch(() => {});
+}
+
+/* Hamming distance between two 64-bit dHashes, via a byte popcount table. */
+const PHASH_POPCOUNT = new Uint8Array(256);
+for (let i = 1; i < 256; i += 1) PHASH_POPCOUNT[i] = (i & 1) + PHASH_POPCOUNT[i >> 1];
+
+function phashBytes(hex) {
+  const bytes = new Uint8Array(8);
+  for (let i = 0; i < 8; i += 1) bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+function phashDistance(a, b) {
+  let dist = 0;
+  for (let i = 0; i < 8; i += 1) dist += PHASH_POPCOUNT[a[i] ^ b[i]];
+  return dist;
+}
+
+function briefItem(item) {
+  return {
+    id: item.id, filename: item.filename, path: item.path, title: item.title,
+    kind: item.kind, size: item.size, width: item.width || 0, height: item.height || 0,
+    addedAt: item.addedAt,
+  };
+}
+
+/* Which copy should be kept: biggest file first, then highest resolution,
+   then the oldest copy (the original in a re-encode pair). */
+function suggestKeep(list) {
+  if (list.length === 1) return { id: list[0].id, reason: 'only copy' };
+  const sorted = [...list].sort((a, b) => ((b.size || 0) - (a.size || 0))
+    || ((b.width || 0) * (b.height || 0)) - ((a.width || 0) * (a.height || 0))
+    || String(a.addedAt || '').localeCompare(String(b.addedAt || '')));
+  const best = sorted[0];
+  const runner = sorted[1];
+  let reason = 'oldest copy';
+  if ((best.size || 0) > (runner.size || 0)) reason = 'largest file';
+  else if ((best.width || 0) * (best.height || 0) > (runner.width || 0) * (runner.height || 0)) reason = 'highest resolution';
+  return { id: best.id, reason };
+}
+
+function findDuplicateGroups() {
+  const byHash = new Map();
+  const hashed = [];
+  for (const item of items) {
+    if (item.hash) {
+      if (!byHash.has(item.hash)) byHash.set(item.hash, []);
+      byHash.get(item.hash).push(item);
+    }
+    if (item.phash && PHASH_RE.test(item.phash)) hashed.push(item);
+  }
+
+  const exact = [];
+  for (const list of byHash.values()) {
+    if (list.length < 2) continue;
+    const keep = suggestKeep(list);
+    exact.push({ items: list.map(briefItem), keepId: keep.id, keepReason: keep.reason });
+  }
+
+  /* Union-find over pairwise near matches. Byte-identical pairs are skipped
+     here — they already appear in the exact-duplicate groups. */
+  const bytesList = hashed.map((item) => phashBytes(item.phash));
+  const parent = hashed.map((_, i) => i);
+  const findRoot = (i) => {
+    while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+    return i;
+  };
+  for (let i = 0; i < hashed.length; i += 1) {
+    for (let j = i + 1; j < hashed.length; j += 1) {
+      if (hashed[i].hash && hashed[i].hash === hashed[j].hash) continue;
+      if (phashDistance(bytesList[i], bytesList[j]) <= NEAR_DUP_MAX_DISTANCE) {
+        const ra = findRoot(i); const rb = findRoot(j);
+        if (ra !== rb) parent[rb] = ra;
+      }
+    }
+  }
+  const components = new Map();
+  for (let i = 0; i < hashed.length; i += 1) {
+    const root = findRoot(i);
+    if (!components.has(root)) components.set(root, []);
+    components.get(root).push(hashed[i]);
+  }
+  const near = [];
+  for (const list of components.values()) {
+    if (list.length < 2) continue;
+    const keep = suggestKeep(list);
+    near.push({ items: list.map(briefItem), keepId: keep.id, keepReason: keep.reason });
+  }
+
+  const missing = items.filter(phashSupported).length;
+  return { exact, near, missing };
+}
+
+/* Backfill fingerprints for everything not covered yet (e.g. items imported
+   before this feature existed). Runs synchronously for the caller; the UI
+   shows progress, and a second scan request gets a 409 while one is running. */
+async function scanAllPhashes() {
+  const pending = items.filter(phashSupported);
+  const root = resolveArchiveRoot();
+  const CHUNK = 12;
+  let scanned = 0;
+  let failed = 0;
+  for (let i = 0; i < pending.length; i += CHUNK) {
+    const chunk = pending.slice(i, i + CHUNK);
+    const jobs = [];
+    for (const item of chunk) {
+      try { jobs.push({ item, src: fromStoredPath(root, item.path) }); }
+      catch { failed += 1; }
+    }
+    if (jobs.length) {
+      await spawnPhashBatch(jobs.map((job) => ({ src: job.src, dst: phashPathFor(job.item.id) })));
+    }
+    for (const job of jobs) {
+      const file = phashPathFor(job.item.id);
+      const hex = (await fsp.readFile(file, 'utf8').catch(() => '')).trim().toLowerCase();
+      try { await fsp.unlink(file); } catch { /* already gone */ }
+      if (PHASH_RE.test(hex)) { job.item.phash = hex; scanned += 1; }
+      else failed += 1;
+    }
+  }
+  if (scanned) await saveData();
+  return { scanned, failed };
+}
+
+/* ------------------------------------------------------------------ */
 /* External downloader bridge (optional tools)                        */
 /* ------------------------------------------------------------------ */
 
@@ -1530,6 +1725,7 @@ async function handleApi(req, res, parsed) {
     ensureWikiForItem(meta);
     await saveData();
     queueThumbs([item]);
+    queuePhashes([item]);
     return sendJson(res, 200, { ok: true, item, duplicate: false });
   }
 
@@ -1579,6 +1775,7 @@ async function handleApi(req, res, parsed) {
     }
     if (imported.length) await saveData();
     queueThumbs(imported);
+    queuePhashes(imported);
     return sendJson(res, 200, { ok: true, imported: imported.length, skipped, duplicates, errors });
   }
 
@@ -1653,6 +1850,7 @@ async function handleApi(req, res, parsed) {
       await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
       if (imported.length) await saveData();
       queueThumbs(imported);
+      queuePhashes(imported);
       const warning = run.code !== 0
         ? `${tool} exited with code ${run.code}; imported what it managed to download`
         : '';
@@ -1722,6 +1920,7 @@ async function handleApi(req, res, parsed) {
     }
     if (imported.length) await saveData();
     queueThumbs(imported);
+    queuePhashes(imported);
     return sendJson(res, 200, {
       ok: true, imported: imported.length, duplicates, errors,
       items: imported, sourceUrl: info.sourceUrl, handle: info.handle,
@@ -2090,6 +2289,23 @@ async function handleApi(req, res, parsed) {
     return sendDownload(res, full, name);
   }
 
+  /* Duplicate report: byte-identical groups (SHA-256) and visually near
+     identical groups (dHash within NEAR_DUP_MAX_DISTANCE bits). */
+  if (pathname === '/api/duplicates' && method === 'GET') {
+    return sendJson(res, 200, findDuplicateGroups());
+  }
+
+  if (pathname === '/api/duplicates/scan' && method === 'POST') {
+    if (phashBusy) return sendJson(res, 409, { error: 'A fingerprint scan is already running' });
+    phashBusy = true;
+    try {
+      const result = await scanAllPhashes();
+      return sendJson(res, 200, { ok: true, ...result, missing: items.filter(phashSupported).length });
+    } finally {
+      phashBusy = false;
+    }
+  }
+
   /* Metadata export — JSON snapshot or flat CSV for spreadsheets */
   if (pathname === '/api/export' && method === 'GET') {
     const format = (parsed.searchParams.get('format') || 'json').toLowerCase();
@@ -2277,7 +2493,7 @@ async function handleApi(req, res, parsed) {
     if (itemsAdded || itemsUpdated || collectionsAdded || collectionsUpdated || wikiAdded || wikiUpdated) {
       await saveData();
     }
-    if (adopted.length) queueThumbs(adopted);
+    if (adopted.length) { queueThumbs(adopted); queuePhashes(adopted); }
     return sendJson(res, 200, {
       ok: true, itemsAdded, itemsUpdated, itemsSkipped,
       collectionsAdded, collectionsUpdated, wikiAdded, wikiUpdated,
