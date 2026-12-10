@@ -864,6 +864,30 @@ function tokenizeSearch(input) {
   return result;
 }
 
+/* Search-token predicates for date ranges and file sizes. Dates accept
+   YYYY-MM-DD, YYYY/MM/DD or YYYYMMDD; sizes accept optional >, >=, <=, <
+   or = operators with kb/mb/gb/tb suffixes (1024-based) or a plain byte
+   count — a bare number means "at least that big". */
+function normalizeSearchDate(value) {
+  const m = String(value || '').trim().match(/^(\d{4})[-/.]?(\d{1,2})[-/.]?(\d{1,2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function parseSizePredicate(value) {
+  const m = String(value || '').trim().match(/^(>=|<=|=|>|<)?\s*([0-9]+(?:\.[0-9]+)?)\s*(kb|mb|gb|tb)?$/i);
+  if (!m) return null;
+  const mult = { b: 1, kb: 1024, mb: 1024 ** 2, gb: 1024 ** 3, tb: 1024 ** 4 }[(m[3] || 'b').toLowerCase()];
+  const bytes = Math.round(Number(m[2]) * mult);
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  return { op: m[1] || '>=', bytes };
+}
+
 function tokenMatches(item, token, ctx) {
   const value = token.value;
   if (!value) return true;
@@ -899,6 +923,25 @@ function tokenMatches(item, token, ctx) {
         String(item.sourceAuthor || '').toLowerCase().includes(value); break;
     case 'type':
       match = item.kind === value || String(item.mime || '').includes(value); break;
+    case 'after': case 'since': {
+      const day = normalizeSearchDate(value);
+      match = Boolean(day) && String(item.addedAt || '').slice(0, 10) >= day; break;
+    }
+    case 'before': case 'until': {
+      const day = normalizeSearchDate(value);
+      match = Boolean(day) && String(item.addedAt || '').slice(0, 10) <= day; break;
+    }
+    case 'size': case 'filesize': case 'bytes': {
+      const pred = parseSizePredicate(value);
+      if (!pred) { match = false; break; }
+      const size = item.size || 0;
+      match = pred.op === '>' ? size > pred.bytes
+        : pred.op === '>=' ? size >= pred.bytes
+        : pred.op === '<' ? size < pred.bytes
+        : pred.op === '<=' ? size <= pred.bytes
+        : size === pred.bytes;
+      break;
+    }
     default: {
       const haystack = [item.title, item.fandom, item.artist, item.note, item.filename,
         item.sourceUrl, item.sourceHandle, item.sourceText, ...(item.tags || [])]

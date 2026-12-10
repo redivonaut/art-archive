@@ -1413,10 +1413,13 @@ function openSearchHelp() {
         <code>fav:yes</code><span>Favorites only</span>
         <code>collection:id</code><span>Items in a collection</span>
         <code>source:x.com</code><span>Source link, handle or author</span>
+        <code>after:2024-01-15</code><span>Added on or after a date (also <code>since:</code>)</span>
+        <code>before:2024-06-01</code><span>Added on or before a date (also <code>until:</code>)</span>
+        <code>size:&gt;5mb</code><span>File size with <code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code> (kb/mb/gb)</span>
         <code>-word</code><span>Exclude a tag or term</span>
         <code>"two words"</code><span>Search an exact phrase</span>
       </div>
-      <div class="field-hint" style="margin-top:16px">Combine freely, e.g. <code>series:sailor_moon char:sailor_moon -rating:e</code>. Plain words search titles, notes, filenames and tags.</div>
+      <div class="field-hint" style="margin-top:16px">Combine freely, e.g. <code>series:sailor_moon char:sailor_moon -rating:e</code> or <code>after:2024-01-01 size:&lt;10mb</code>. Plain words search titles, notes, filenames and tags.</div>
       <div class="detail-section-title" style="margin-top:20px">KEYBOARD</div>
       <div class="syntax-grid">
         <code>/</code><span>Jump to the search box</span>
