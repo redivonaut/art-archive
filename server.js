@@ -41,6 +41,7 @@ const DEFAULT_CONFIG = {
   backend: 'json',
   tagCategories: {},
   defaultContentRating: 'safe',
+  saucenaoApiKey: '',
 };
 
 const MIME = {
@@ -2508,6 +2509,63 @@ async function handleApi(req, res, parsed) {
     if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'File missing' });
     exec(`explorer /select,"${full.replace(/"/g, '\\"')}"`);
     return sendJson(res, 200, { ok: true });
+  }
+
+  if (pathname === '/api/find-source' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const item = items.find((i) => i.id === body.id);
+    if (!item) return sendJson(res, 404, { error: 'Item not found' });
+    if (item.kind !== 'image') return sendJson(res, 400, { error: 'Only images can be reverse-searched.' });
+    const useUrl = body.useUrl === true && item.sourceUrl;
+    let fileBuf = null;
+    if (!useUrl) {
+      const full = fromStoredPath(resolveArchiveRoot(), item.path);
+      if (!fs.existsSync(full)) return sendJson(res, 404, { error: 'File missing' });
+      fileBuf = await fsp.readFile(full);
+    }
+    const form = new FormData();
+    if (useUrl) form.append('url', item.sourceUrl);
+    else form.append('file', new Blob([fileBuf], { type: item.mime || 'image/jpeg' }), item.filename);
+    form.append('output_type', '2');
+    form.append('numres', '6');
+    if (config.saucenaoApiKey) form.append('api_key', config.saucenaoApiKey);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    let json;
+    try {
+      const upstream = await fetch('https://saucenao.com/search.php', { method: 'POST', body: form, signal: controller.signal });
+      const text = await upstream.text();
+      try { json = JSON.parse(text); }
+      catch {
+        throw new Error(upstream.ok ? 'SauceNAO returned an unexpected response.' : `SauceNAO request failed (HTTP ${upstream.status}).`);
+      }
+    } catch (error) {
+      if (error.name === 'AbortError') throw new Error('SauceNAO did not respond within 30 seconds.');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    const results = (json.results || []).map((r) => {
+      const d = r.data || {};
+      return {
+        similarity: r.header?.similarity ?? null,
+        thumbnail: r.header?.thumbnail || '',
+        index: r.header?.index_name || '',
+        title: d.title || d.jp_name || '',
+        artist: d.artist || d.member_name || d.creator || d.twitter || '',
+        source: d.source || '',
+        character: d.character || '',
+        extUrl: d.ext_url || d.member_url || '',
+      };
+    });
+    if (!results.length && json.header?.message) return sendJson(res, 502, { error: json.header.message });
+    return sendJson(res, 200, {
+      ok: true,
+      resultsFound: json.header?.results_found ?? results.length,
+      shortRemaining: json.header?.short_remaining ?? null,
+      longRemaining: json.header?.long_remaining ?? null,
+      results,
+    });
   }
 
   return sendJson(res, 404, { error: 'Unknown endpoint' });

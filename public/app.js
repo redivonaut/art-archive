@@ -738,6 +738,7 @@ function openDetail(id) {
           <div class="path-box">${esc(state.config.archiveRoot || 'archive')}\\${esc(item.path.split('/').join('\\'))}</div>
           <div style="display:flex;gap:8px;margin-top:10px">
             <button class="btn btn-sm" id="revealBtn">📂 Show in folder</button>
+            ${item.kind === 'image' ? '<button class="btn btn-sm" id="findSourceBtn">🔎 Find source</button>' : ''}
             <label class="checkbox-row" style="margin:0"><input type="checkbox" id="deleteFile"> Delete file too</label>
           </div>
         </div>
@@ -845,6 +846,9 @@ function openDetail(id) {
       await api('/api/reveal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
     } catch (error) { toast(error.message, 'error'); }
   });
+
+  const findBtn = $('#findSourceBtn');
+  if (findBtn) findBtn.addEventListener('click', () => openFindSourceModal(item));
 
   const go = (offset) => {
     const next = index + offset;
@@ -1495,6 +1499,80 @@ function renderDupGroups(data) {
 }
 
 /* ------------------------------------------------------------------ */
+/* SauceNAO find-source                                                */
+/* ------------------------------------------------------------------ */
+
+function openFindSourceModal(item) {
+  showModal(`
+    ${modalHead('Send to SauceNAO?')}
+    <div class="modal-body">
+      <p style="margin:0 0 10px;line-height:1.5;color:var(--text)">
+        Art Archive will ask <strong>saucenao.com</strong> — a third-party reverse-image service —
+        where “${esc(item.title || item.filename)}” came from.</p>
+      <div class="info-line"><span>File</span><span>${esc(item.filename)}</span></div>
+      <div class="info-line"><span>Size</span><span>${formatSize(item.size)}${item.width && item.height ? ` · ${item.width}×${item.height}` : ''}</span></div>
+      ${item.sourceUrl ? `
+      <label class="checkbox-row" style="margin-top:12px">
+        <input type="checkbox" id="srcUseUrl"> Search by original link instead (no upload)
+      </label>
+      <div class="field-hint" style="margin:-4px 0 0 24px">${esc(item.sourceUrl)}</div>` : ''}
+      <div class="field-hint">The file leaves this machine and is handled under SauceNAO's terms.</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close>Cancel</button>
+      <button class="btn btn-primary" id="srcGo">🔎 Search SauceNAO</button>
+    </div>`, 'small');
+
+  $('#srcGo').addEventListener('click', async () => {
+    const useUrl = !!$('#srcUseUrl')?.checked;
+    const btn = $('#srcGo');
+    btn.disabled = true;
+    btn.textContent = 'Searching…';
+    try {
+      const data = await api('/api/find-source', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item.id, useUrl }),
+      });
+      closeModal();
+      openSourceResultsModal(item, data);
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = '🔎 Search SauceNAO';
+      toast(error.message, 'error');
+    }
+  });
+}
+
+function openSourceResultsModal(item, data) {
+  const rows = data.results.map((r) => `
+    <div class="src-row">
+      <div class="src-thumb">${r.thumbnail
+        ? `<img src="${esc(r.thumbnail)}" alt="" loading="lazy" onerror="this.style.display='none'">`
+        : '<div class="placeholder">▨</div>'}</div>
+      <div class="src-meta">
+        <div class="src-line1">
+          <span class="src-sim">${r.similarity != null ? `${Number(r.similarity).toFixed(1)}%` : '—'}</span>
+          <strong class="src-title">${esc(r.title || 'Untitled')}</strong>
+        </div>
+        <div class="src-sub">
+          ${r.artist ? `by ${esc(r.artist)} · ` : ''}${r.source ? `${esc(r.source)} · ` : ''}${r.index ? `${esc(r.index)}` : ''}
+        </div>
+        ${r.extUrl ? `<a class="src-link" href="${esc(r.extUrl)}" target="_blank" rel="noopener noreferrer">Open source ↗</a>` : ''}
+      </div>
+    </div>`).join('');
+  showModal(`
+    ${modalHead(`SauceNAO results — ${esc(item.filename)}`)}
+    <div class="modal-body">
+      <div class="field-hint" style="margin-bottom:10px">
+        ${data.resultsFound} match${data.resultsFound === 1 ? '' : 'es'} found${data.shortRemaining != null ? ` · ${data.shortRemaining} short API search${data.shortRemaining === 1 ? '' : 'es'} left today` : ''}.
+        Click a result to open the original post.
+      </div>
+      ${rows || '<div class="src-empty">No matches found on SauceNAO.</div>'}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Close</button></div>`, 'wide');
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1529,6 +1607,9 @@ function openSettingsModal() {
         <div class="field-hint">Switching copies all current data to the new store. Automatic backups stay JSON either way.</div></div>
       <div class="field"><label for="sSources">Source folders <span style="text-transform:none;font-weight:400">(one per line, reference only)</span></label>
         <textarea id="sSources">${esc((c.sourceFolders || []).join('\n'))}</textarea></div>
+      <div class="field"><label for="sSauceKey">SauceNAO API key <span style="text-transform:none;font-weight:400">(optional)</span></label>
+        <input type="password" id="sSauceKey" value="${esc(c.saucenaoApiKey || '')}" autocomplete="off" placeholder="leave empty for anonymous search">
+        <div class="field-hint">Used by “Find source” in the details panel. Free key from saucenao.com/user.php?page=search-api; without it requests are anonymous and rate-limited.</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:16px;margin-top:8px">
         <button class="btn" id="tagManagerBtn">🏷 Tag categories</button>
         <button class="btn" id="collectionManagerBtn">◆ Collections</button>
@@ -1563,6 +1644,7 @@ function openSettingsModal() {
           defaultContentRating: $('#sRatingDefault').value, duplicateHandling: $('#sDuplicates').value,
           backend: $('#sBackend').value,
           sourceFolders: $('#sSources').value.split('\n').map((s) => s.trim()).filter(Boolean),
+          saucenaoApiKey: $('#sSauceKey').value.trim(),
         }),
       });
       state.config = result.config; closeModal(); toast('Settings saved', 'success'); await load();
