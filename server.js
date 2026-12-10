@@ -24,6 +24,7 @@ const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
 const BACKUP_NAME_RE = /^archive-\d{8}-\d{6}\.json$/;
 const THUMB_DIR = path.join(DATA_DIR, 'thumbs');
 const THUMB_SCRIPT = path.join(ROOT, 'scripts', 'make-thumbs.ps1');
+const DOWNLOAD_DIR = path.join(DATA_DIR, 'downloads');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT = Number(process.env.PORT || 8787);
 const MAX_UPLOAD = 200 * 1024 * 1024;
@@ -399,6 +400,7 @@ function normalizeDate(input) {
   const raw = String(input).trim();
   if (!raw) return '';
   if (/^\d{10,13}$/.test(raw)) return normalizeDate(Number(raw));
+  if (/^\d{8}$/.test(raw)) return normalizeDate(`${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`);
   let date = new Date(raw);
   if (!Number.isNaN(date.getTime())) return date.toISOString();
   const match = raw.match(/^[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+([+-]\d{4})\s+(\d{4})$/);
@@ -1302,6 +1304,142 @@ async function serveThumb(req, res, id) {
 }
 
 /* ------------------------------------------------------------------ */
+/* External downloader bridge (optional tools)                        */
+/* ------------------------------------------------------------------ */
+
+/* URL downloads are handed to an external tool — gallery-dl for image
+   galleries, yt-dlp for video sites — and whatever lands in the temp
+   folder is ingested through the normal import pipeline. Both tools are
+   optional; the app itself stays dependency-free. Detection and runs
+   avoid stdout pipes entirely (a log file plus exit codes), so they also
+   work in locked-down shells where pipes are refused. */
+
+let downloaderBusy = false;
+
+function detectDownloader(name) {
+  return new Promise((resolve) => {
+    let logPath = null;
+    let fd = null;
+    try {
+      logPath = path.join(DOWNLOAD_DIR, `.detect-${crypto.randomBytes(4).toString('hex')}.log`);
+      fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+      fd = fs.openSync(logPath, 'w');
+    } catch { logPath = null; fd = null; }
+    let done = false;
+    let timer = null;
+    const settle = (result) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      if (logPath) { try { fs.unlinkSync(logPath); } catch { /* ignore */ } }
+      resolve(result);
+    };
+    let child;
+    try {
+      child = spawn(name, ['--version'], { stdio: ['ignore', fd ?? 'ignore', 'ignore'], windowsHide: true });
+    } catch { return settle({ found: false }); }
+    timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } settle({ found: false }); }, 10000);
+    child.on('error', () => settle({ found: false }));
+    child.on('close', (code) => {
+      if (code !== 0) return settle({ found: false });
+      let version = '';
+      if (logPath) {
+        try {
+          const text = fs.readFileSync(logPath, 'utf8');
+          version = text.split('\n').map((line) => line.trim()).filter(Boolean)[0] || '';
+        } catch { /* ignore */ }
+      }
+      settle(version ? { found: true, version: version.slice(0, 120) } : { found: true });
+    });
+  });
+}
+
+/* Run an external downloader with its output going to a log file; no
+   stdout pipes are involved. Resolves with the exit code and the last
+   lines of the log (the tail doubles as an error message). */
+function runDownloader(command, args, cwd, logPath) {
+  return new Promise((resolve) => {
+    let fd = null;
+    try { fd = fs.openSync(logPath, 'w'); } catch { fd = null; }
+    let child;
+    try {
+      child = spawn(command, args, { cwd, stdio: ['ignore', fd ?? 'ignore', fd ?? 'ignore'], windowsHide: true });
+    } catch (error) {
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      return resolve({ code: -1, tail: error.message });
+    }
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { child.kill(); } catch { /* ignore */ } }, 10 * 60 * 1000);
+    child.on('error', () => {
+      clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      resolve({ code: -1, tail: 'Could not start the downloader' });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+      let tail = '';
+      if (!timedOut) {
+        try {
+          const lines = fs.readFileSync(logPath, 'utf8').split('\n').map((line) => line.trim()).filter(Boolean);
+          tail = lines.slice(-3).join(' | ').slice(0, 400);
+        } catch { /* ignore */ }
+      }
+      if (timedOut) tail = 'The download timed out after 10 minutes and was cancelled';
+      resolve({ code: timedOut ? null : code, tail });
+    });
+  });
+}
+
+/* Recursively collect *.json sidecars a downloader wrote, keyed by the
+   name they describe: foo.png.json -> "foo.png", foo.info.json -> "foo.info". */
+async function collectSidecars(dir, out = new Map(), depth = 0) {
+  if (depth > 6) return out;
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) await collectSidecars(full, out, depth + 1);
+    else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.json') {
+      try {
+        const parsed = JSON.parse(await fsp.readFile(full, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          out.set(path.basename(entry.name, '.json'), parsed);
+        }
+      } catch { /* malformed sidecar: skip it */ }
+    }
+  }
+  return out;
+}
+
+/* Map the many sidecar shapes (gallery-dl extractors, yt-dlp info.json)
+   onto archive metadata. Best effort — unknown fields are ignored. */
+function sidecarToMeta(raw) {
+  const str = (value) => {
+    if (value == null) return '';
+    if (typeof value === 'object') return String(value.name || value.username || value.screen_name || value.fullname || '').trim();
+    return String(value).trim();
+  };
+  const firstOf = (...values) => values.find((value) => value != null && String(value).trim() !== '') ?? '';
+  let tags = raw.tags;
+  if (tags && !Array.isArray(tags) && typeof tags === 'object') tags = Object.keys(tags);
+  const ratings = {
+    e: 'explicit', q: 'suggestive', s: 'safe', g: 'safe',
+    general: 'safe', safe: 'safe', suggestive: 'suggestive',
+    questionable: 'suggestive', explicit: 'explicit',
+  };
+  return {
+    title: str(firstOf(raw.title, raw.fulltitle, raw.full_title, raw.head)),
+    artist: str(firstOf(raw.artist, raw.author, raw.uploader, raw.creator)),
+    fandom: str(firstOf(raw.fandom, raw.copyright, raw.series, raw.circle, raw.playlist)),
+    tags: Array.isArray(tags) ? tags : [],
+    date: firstOf(raw.date, raw.created_at, raw.uploaded_at, raw.upload_date, raw.pubdate, raw.timestamp, raw.year),
+    contentRating: ratings[String(raw.rating || '').toLowerCase()] || '',
+    sourceUrl: str(firstOf(raw.url, raw.webpage_url, raw.page_url, raw.source, raw.post_url, raw.archive_url)),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -1389,6 +1527,86 @@ async function handleApi(req, res, parsed) {
     if (imported.length) await saveData();
     queueThumbs(imported);
     return sendJson(res, 200, { ok: true, imported: imported.length, skipped, duplicates, errors });
+  }
+
+  /* What downloader tools are available on this machine? */
+  if (pathname === '/api/downloader' && method === 'GET') {
+    const [galleryDl, ytDlp] = await Promise.all([detectDownloader('gallery-dl'), detectDownloader('yt-dlp')]);
+    return sendJson(res, 200, { ok: true, galleryDl, ytDlp });
+  }
+
+  /* Download a URL with an external tool, then ingest what it fetched. */
+  if (pathname === '/api/import-url' && method === 'POST') {
+    if (downloaderBusy) return sendJson(res, 409, { error: 'A download is already running — wait for it to finish' });
+    const body = await readJsonBody(req);
+    const tool = body.tool === 'yt-dlp' || body.tool === 'gallery-dl' ? body.tool : null;
+    if (!tool) return sendJson(res, 400, { error: 'Tool must be "gallery-dl" or "yt-dlp"' });
+    let target;
+    try { target = new URL(String(body.url || '').trim()); }
+    catch { return sendJson(res, 400, { error: 'That does not look like a URL' }); }
+    if (!/^https?:$/.test(target.protocol)) return sendJson(res, 400, { error: 'Only http(s) links can be downloaded' });
+    const detected = await detectDownloader(tool);
+    if (!detected.found) {
+      return sendJson(res, 400, { error: `${tool} was not found on PATH. Install it (e.g. "pip install ${tool}") to use URL downloads.` });
+    }
+    downloaderBusy = true;
+    const workDir = path.join(DOWNLOAD_DIR, `${fileStamp()}-${crypto.randomBytes(3).toString('hex')}`);
+    try {
+      await fsp.mkdir(workDir, { recursive: true });
+      const args = tool === 'yt-dlp'
+        ? ['--write-info-json', '--no-playlist', target.href]
+        : ['--write-metadata', target.href];
+      const run = await runDownloader(tool, args, workDir, path.join(workDir, 'downloader.log'));
+      const files = await scanMediaFolder(workDir, true);
+      if (!files.length) {
+        await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        if (run.code !== 0) return sendJson(res, 502, { error: `${tool} failed${run.tail ? `: ${run.tail}` : ''}` });
+        return sendJson(res, 400, { error: 'The download finished but no media files were found' });
+      }
+      const sidecars = await collectSidecars(workDir);
+      const root = resolveArchiveRoot();
+      const imported = [];
+      const errors = [];
+      let duplicates = 0;
+      for (const file of files) {
+        try {
+          const content = await fsp.readFile(file);
+          const dup = isDuplicate(content);
+          if (dup.duplicate) { duplicates += 1; continue; }
+          const filename = safeSegment(path.basename(file), 'untitled') || 'untitled';
+          const stem = path.parse(file).name;
+          const side = sidecarToMeta(sidecars.get(path.basename(file)) || sidecars.get(`${stem}.info`) || sidecars.get(stem) || {});
+          const meta = normalizeMeta({
+            title: side.title || path.parse(filename).name,
+            fandom: side.fandom,
+            artist: side.artist,
+            tags: side.tags,
+            date: side.date,
+            contentRating: side.contentRating || undefined,
+          });
+          const full = uniqueDestination(root, relativePathFor(meta, filename));
+          await fsp.mkdir(path.dirname(full), { recursive: true });
+          const fileStat = await fsp.stat(file);
+          await fsp.copyFile(file, full);
+          const item = makeItem(meta, filename, full, root, {
+            size: fileStat.size, hash: dup.hash,
+            sourceUrl: side.sourceUrl || target.href, sourceAuthor: side.artist,
+          });
+          items.unshift(item);
+          ensureWikiForItem(meta);
+          imported.push(item);
+        } catch (error) { errors.push({ file: path.basename(file), error: error.message }); }
+      }
+      await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      if (imported.length) await saveData();
+      queueThumbs(imported);
+      const warning = run.code !== 0
+        ? `${tool} exited with code ${run.code}; imported what it managed to download`
+        : '';
+      return sendJson(res, 200, { ok: true, imported: imported.length, duplicates, errors, tool, warning });
+    } finally {
+      downloaderBusy = false;
+    }
   }
 
   /* Resolve a link without importing it (for the preview step) */

@@ -950,6 +950,65 @@ function openLinkImportModal() {
 }
 
 /* ------------------------------------------------------------------ */
+/* URL import via external downloader (gallery-dl / yt-dlp)           */
+/* ------------------------------------------------------------------ */
+
+async function openUrlImportModal() {
+  let tools = { galleryDl: { found: false }, ytDlp: { found: false } };
+  try { tools = await api('/api/downloader'); } catch { /* detection failed: show install hint */ }
+  const galleryDl = tools.galleryDl || { found: false };
+  const ytDlp = tools.ytDlp || { found: false };
+  const anyFound = galleryDl.found || ytDlp.found;
+  const toolLine = (name, info) => info.found
+    ? `<div class="tool-status ok">✓ ${name} found${info.version ? ` (${esc(info.version)})` : ''}</div>`
+    : `<div class="tool-status miss">✗ ${name} not found on PATH</div>`;
+
+  showModal(`
+    ${modalHead('Import from a URL')}
+    <div class="modal-body">
+      ${anyFound ? '' : '<div class="field-hint" style="margin-bottom:10px">URL downloads are handed to an external tool — nothing extra is bundled with the archive. Install one of them, then reopen this dialog:</div>'}
+      ${toolLine('gallery-dl', galleryDl)}
+      ${toolLine('yt-dlp', ytDlp)}
+      ${anyFound ? `
+      <div class="field" style="margin-top:14px"><label for="uUrl">Link to download</label>
+        <input type="text" id="uUrl" placeholder="https://site.com/gallery/123" autocomplete="off"></div>
+      <div class="field"><label for="uTool">Tool</label><select id="uTool">
+        ${galleryDl.found ? '<option value="gallery-dl">gallery-dl — images, most sites</option>' : ''}
+        ${ytDlp.found ? '<option value="yt-dlp">yt-dlp — video sites</option>' : ''}
+      </select></div>
+      <div class="field-hint">Metadata sidecars are merged in when the tool writes them. The download runs on this machine; the archive stays local.</div>` : `
+      <div class="field-hint" style="margin-top:10px">gallery-dl: <code>pip install gallery-dl</code><br>yt-dlp: <code>pip install yt-dlp</code></div>`}
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button>${anyFound ? '<button class="btn btn-primary" id="uGo">Download</button>' : ''}</div>`, 'small');
+
+  if (!anyFound) return;
+  $('#uGo').addEventListener('click', async () => {
+    const button = $('#uGo');
+    const url = $('#uUrl').value.trim();
+    if (!url) return toast('Paste a link first', 'error');
+    button.disabled = true; button.textContent = 'Downloading…';
+    $('#uUrl').disabled = true; $('#uTool').disabled = true;
+    try {
+      const result = await api('/api/import-url', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, tool: $('#uTool').value }),
+      });
+      closeModal();
+      const parts = [`Imported ${result.imported} file${result.imported === 1 ? '' : 's'}`];
+      if (result.duplicates) parts.push(`${result.duplicates} duplicate${result.duplicates === 1 ? '' : 's'} skipped`);
+      if (result.errors && result.errors.length) parts.push(`${result.errors.length} failed`);
+      toast(parts.join(', '), result.imported ? 'success' : 'error');
+      if (result.warning) toast(result.warning, 'error');
+      await load();
+    } catch (error) {
+      toast(error.message, 'error');
+      button.disabled = false; button.textContent = 'Download';
+      $('#uUrl').disabled = false; $('#uTool').disabled = false;
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
 /* Folder import & browsers                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1504,6 +1563,7 @@ $('#content').addEventListener('click', (event) => {
 $('#uploadBtn').addEventListener('click', openUploadModal);
 $('#folderImportBtn').addEventListener('click', () => openFolderImportModal());
 $('#linkImportBtn').addEventListener('click', openLinkImportModal);
+$('#urlImportBtn').addEventListener('click', openUrlImportModal);
 $('#openSettings').addEventListener('click', openSettingsModal);
 $('#mobileMenu').addEventListener('click', () => $('#sidebar').classList.toggle('open'));
 async function toggleDetailFavorite() {
