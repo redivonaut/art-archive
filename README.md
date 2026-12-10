@@ -8,16 +8,23 @@ Danbooru's metadata model, but single-user, offline, and with real folder organi
 - Double-click **`start.bat`**, or
 - Run `node server.js` and open <http://localhost:8787>
 
-No installs, no dependencies, no account, no internet required.
+No installs, no dependencies, no account. Everything stays on your machine — only the
+optional **Link** import and SauceNAO reverse-image search use the internet, and video
+thumbnails use **ffmpeg** if you have it installed.
 
 ## How it works
 
 - Media is stored on disk in a folder tree you control, by default:
   `archive/<series>/<artist>/<filename>`
-- Metadata (tags, notes, ratings, collections, wiki pages, file locations) lives in `data/archive.json`.
+- Metadata (tags, notes, ratings, collections, wiki pages, file locations) lives in
+  `data/archive.json` — or an optional SQLite database `data/archive.db`
+  (Settings → Storage backend, needs Node 22.5+).
+- Caches and safety data also live under `data/`: thumbnails (`data/thumbs`),
+  duplicate fingerprints (`data/phash`) and automatic backups (`data/backups`).
 - Settings live in `config.json`.
-- Nothing is uploaded from your archive. The only exception is the optional
-  **Link** import, which fetches a public post/image from the internet.
+- Nothing is uploaded from your archive. The exceptions are the optional **Link**
+  import (fetches a public post/image) and the optional SauceNAO reverse-image
+  search — both ask for confirmation before anything leaves your PC.
 
 ## Adding media
 
@@ -101,12 +108,74 @@ rating:s | rating:q | rating:e    safe / suggestive / explicit
 fav:yes                          favorites
 collection:<id>                  items in a collection
 source:x.com                     source link, handle or author
+type:image | type:video          media kind (also matches a MIME substring)
+after:2024-01-31                 added on/after this date (also since:)
+before:2024-12-31                added on/before this date (also until:)
+size:>2mb                        file size (also filesize:; ops > >= < <= =,
+                                 units kb mb gb tb; the default operator is >=)
 -word                            exclude
 plain words                      title, notes, filename, tags
 ```
 
 Combine freely: `series:sailor_moon char:sailor_moon -rating:e`. Autocomplete appears
 as you type.
+
+## Thumbnails & video previews
+
+- Image thumbnails are generated automatically with Windows' built-in GDI+
+  (via `scripts/make-thumbs.ps1` — no installs) and cached in `data/thumbs`. They're
+  created right after import (or on first request) and served from `/thumb/<id>`.
+  Formats GDI+ can't decode (e.g. WebP, AVIF) get no thumbnail — the grid then falls
+  back to the original file.
+- Videos get thumbnails too **when ffmpeg is on your PATH**. The app detects ffmpeg at
+  startup and extracts a frame right after import (or on first request). Without
+  ffmpeg, videos keep a placeholder icon in the grid — playback in the details panel
+  is unaffected.
+- Delete `data/thumbs` to force a full rebuild.
+
+## Duplicates
+
+Open **⧉ Duplicates** in the sidebar to find:
+
+- **Exact duplicates** — identical files, matched by SHA-256 hash.
+- **Near duplicates** — visually similar images (re-encodes, resizes, small crops),
+  matched with a 64-bit perceptual dHash fingerprint (`scripts/make-phash.ps1`);
+  images within 8 bits of Hamming distance are grouped together.
+
+**Fingerprint missing images** scans items that don't have a fingerprint yet. Import-time
+duplicate handling (skip or keep both) is in Settings.
+
+## Reverse image search (SauceNAO)
+
+Open an item and click **🔎 Find source**. A privacy confirmation shows exactly what will
+be sent, then the image (or its source URL, if you prefer) goes to saucenao.com and the
+results show similarity, source site, title, artist and character with links back.
+
+- Only images can be reverse-searched; nothing else from your archive is uploaded.
+- Optional: add a free SauceNAO API key in **Settings**. Without one, requests are
+  anonymous and rate-limited (and some anonymous accounts are rejected by SauceNAO).
+
+## Danbooru-compatible API
+
+A read-only, Danbooru v1-shaped JSON API lets Danbooru-style tools browse your archive:
+
+- `GET /danbooru/v1/posts.json?tags=...&limit=...&page=...` — list posts. The `tags`
+  parameter takes the same search syntax (`char:...`, `-exclude`, plain words, …).
+- `GET /danbooru/v1/posts/<id>.json` — a single post. Ids are stable numeric values
+  derived from each item.
+
+Posts carry `id`, a space-separated `tags` string, `rating` (s/q/e), `source`,
+`file_url` (served from `/media/…`) and `file` dimensions/size. Nothing is ever written
+through these endpoints.
+
+## Storage, backups & exports
+
+- **Automatic backups** — on every save a JSON snapshot is written to `data/backups`
+  (at most one per hour, newest 20 kept). This works with either storage backend.
+- **Settings → ⬇ Download backup** grabs the current archive immediately;
+  **⬇ Export JSON / Export CSV** and **⬆ Import metadata** live there too.
+- Switching storage backend (JSON ↔ SQLite) copies all current data across; automatic
+  backups stay JSON either way.
 
 ## Extra features
 
@@ -117,6 +186,11 @@ as you type.
 - **Show in folder** — open the actual file in Windows Explorer
 - Wiki pages for artists, series, characters and general tags, with aliases and galleries
 - Grid and list views, sorting, search, keyboard-friendly autocomplete
+- Cached thumbnails for images, and for videos when ffmpeg is available
+- Exact + near-duplicate detection with dHash fingerprints
+- SauceNAO reverse-image search ("Find source")
+- Read-only Danbooru-compatible API for interop
+- Automatic rolling backups plus manual backup / JSON / CSV export
 
 ## Configuration
 
@@ -127,12 +201,16 @@ In **Settings** you can change:
   `{name}`, `{ext}`, `{filename}`, `{year}`, `{date}`, `{type}`, `{contentRating}`
 - Default series / artist / content rating
 - Duplicate handling (skip or keep both)
+- Storage backend — JSON file or SQLite database (Node 22.5+)
+- SauceNAO API key (optional, for "Find source")
 
 ## Data safety
 
 - Importing from the file picker **copies** files. Folder import defaults to copy too.
 - Deleting an entry keeps the file unless you check *Delete file too*.
-- `data/archive.json` is the metadata database — back it up if you want.
+- `data/archive.json` (or `data/archive.db` if you use SQLite) is the metadata database.
+  Automatic rolling backups in `data/backups` protect it, and you can download a backup
+  or export JSON/CSV manually from Settings.
 - Changing the folder template does not move existing files until you click *Reorganize*.
 
 ## Port
