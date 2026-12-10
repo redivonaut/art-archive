@@ -185,6 +185,28 @@ const saveData = async () => {
 };
 const saveConfig = () => writeJson(CONFIG_FILE, config);
 
+/**
+ * Best-effort fill of width/height for image items archived before
+ * dimension capture existed. Only reads file headers, so it stays cheap
+ * even for large archives; items whose files are missing are skipped.
+ */
+async function backfillDimensions() {
+  let changed = false;
+  const root = resolveArchiveRoot();
+  for (const item of items) {
+    if (item.kind !== 'image' || (item.width > 0 && item.height > 0)) continue;
+    const abs = fromStoredPath(root, item.path);
+    if (!fs.existsSync(abs)) continue;
+    const dims = imageDimensions(abs);
+    if (dims && dims.width > 0 && dims.height > 0) {
+      item.width = dims.width;
+      item.height = dims.height;
+      changed = true;
+    }
+  }
+  if (changed) await saveData();
+}
+
 function fileStamp(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
@@ -406,9 +428,90 @@ function normalizeMeta(input = {}) {
   };
 }
 
+/**
+ * Best-effort image dimensions parsed straight from file headers
+ * (PNG, GIF, BMP, WebP, JPEG, AVIF/HEIF). Pure JS so there is no image
+ * library dependency; only the first 64 KB is read. Returns
+ * { width, height } or null when the format is unknown or unreadable.
+ */
+function imageDimensions(filePath) {
+  let buf;
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const head = Buffer.alloc(64 * 1024);
+      const read = fs.readSync(fd, head, 0, head.length, 0);
+      buf = head.subarray(0, read);
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  if (buf.length < 24) return null;
+  const ascii = (start, end) => buf.subarray(start, end).toString('ascii');
+  // PNG: signature then IHDR with big-endian width/height at offsets 16/20.
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  // GIF: logical screen width/height, little-endian u16 at offsets 6/8.
+  if (ascii(0, 3) === 'GIF' && (ascii(3, 6) === '87a' || ascii(3, 6) === '89a')) {
+    return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+  }
+  // BMP: DIB header signed width/height at offsets 18/22 (height may be
+  // negative for top-down bitmaps).
+  if (ascii(0, 2) === 'BM' && buf.length >= 26) {
+    return { width: Math.abs(buf.readInt32LE(18)), height: Math.abs(buf.readInt32LE(22)) };
+  }
+  // WebP: RIFF container with VP8 (lossy), VP8L (lossless) or VP8X (extended).
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+    const fourcc = ascii(12, 16);
+    if (fourcc === 'VP8 ' && buf.length >= 30 &&
+        buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (fourcc === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+    if (fourcc === 'VP8X' && buf.length >= 27) {
+      return {
+        width: 1 + buf[21] + (buf[22] << 8) + (buf[23] << 16),
+        height: 1 + buf[24] + (buf[25] << 8) + (buf[26] << 16),
+      };
+    }
+    return null;
+  }
+  // JPEG: walk the marker segments to the first start-of-frame header.
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < buf.length) {
+      if (buf[offset] !== 0xff) { offset += 1; continue; }
+      const marker = buf[offset + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2; continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const length = buf.readUInt16BE(offset + 2);
+      if (length < 2) break;
+      // SOF0-SOF3, SOF5-SOF7, SOF9-SOF11, SOF13-SOF15 carry the geometry;
+      // DHT (0xc4), JPG (0xc8) and DAC (0xcc) do not.
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        return { height: buf.readUInt16BE(offset + 5), width: buf.readUInt16BE(offset + 7) };
+      }
+      offset += 2 + length;
+    }
+    return null;
+  }
+  // AVIF/HEIF: best-effort scan for an ispe (image spatial properties) box.
+  const ispe = buf.indexOf(Buffer.from('ispe'), 0);
+  if (ispe > 0 && ispe + 16 <= buf.length) {
+    return { width: buf.readUInt32BE(ispe + 8), height: buf.readUInt32BE(ispe + 12) };
+  }
+  return null;
+}
+
 function makeItem(meta, filename, absolute, root, extra = {}) {
   const ext = path.extname(filename).toLowerCase();
   const now = new Date().toISOString();
+  const dims = VIDEO_EXT.has(ext) ? null : imageDimensions(absolute);
   return {
     id: crypto.randomUUID(),
     filename: path.basename(absolute),
@@ -416,6 +519,8 @@ function makeItem(meta, filename, absolute, root, extra = {}) {
     mime: MIME[ext] || (VIDEO_EXT.has(ext) ? 'video/mp4' : 'image/jpeg'),
     kind: VIDEO_EXT.has(ext) ? 'video' : 'image',
     size: extra.size || 0,
+    width: dims ? dims.width : 0,
+    height: dims ? dims.height : 0,
     hash: extra.hash || '',
     sourcePath: extra.sourcePath || '',
     sourceUrl: extra.sourceUrl || '',
@@ -1676,6 +1781,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 loadState()
+  .then(backfillDimensions)
   .then(() => server.listen(PORT, () => {
     console.log(`\n  Art Archive Dashboard`);
     console.log(`  Open:  http://localhost:${PORT}`);

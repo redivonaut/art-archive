@@ -625,7 +625,7 @@ function openDetail(id) {
           ` : ''}
           <div class="detail-section-title">FILE INFO</div>
           <div class="info-line"><span>File</span><span>${esc(item.filename)}</span></div>
-          <div class="info-line"><span>Size</span><span>${formatSize(item.size)}</span></div>
+          <div class="info-line"><span>Size</span><span>${formatSize(item.size)}${item.width && item.height ? ` · ${item.width}×${item.height}` : ''}</span></div>
           <div class="info-line"><span>Added</span><span>${formatDate(item.addedAt)}</span></div>
           <div class="detail-section-title">LOCATION ON DISK</div>
           <div class="path-box">${esc(state.config.archiveRoot || 'archive')}\\${esc(item.path.split('/').join('\\'))}</div>
