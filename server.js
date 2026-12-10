@@ -1702,6 +1702,58 @@ async function handleApi(req, res, parsed) {
     return sendJson(res, 200, { ok: true, moved, errors });
   }
 
+  if (pathname === '/api/rename' && method === 'POST') {
+    const body = await readJsonBody(req);
+    const ids = Array.isArray(body.ids) ? body.ids.slice(0, 5000) : [];
+    const template = String(body.template || '').trim();
+    const dryRun = body.dryRun === true;
+    if (!ids.length) return sendJson(res, 400, { error: 'No items given' });
+    if (!template) return sendJson(res, 400, { error: 'A filename template is required' });
+    const root = resolveArchiveRoot();
+    const plans = [];
+    const claimed = new Set();
+    for (const id of ids) {
+      const item = items.find((i) => i.id === id);
+      if (!item) { plans.push({ id, from: '', to: '', error: 'Item not found' }); continue; }
+      const tokens = { ...tokensFor(item, item.filename), id: item.id };
+      let name = template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, key) =>
+        (Object.prototype.hasOwnProperty.call(tokens, key) ? String(tokens[key]) : match));
+      name = safeSegment(name.split(/[\\/]/).pop() || '', '');
+      if (!name) name = item.filename;
+      if (!path.extname(name)) name += `.${tokens.ext}`;
+      if (name === item.filename) { plans.push({ id, from: item.filename, to: name, unchanged: true }); continue; }
+      let oldFull;
+      try { oldFull = fromStoredPath(root, item.path); } catch (error) {
+        plans.push({ id, from: item.filename, to: name, error: 'Stored path is invalid' }); continue;
+      }
+      if (!fs.existsSync(oldFull)) { plans.push({ id, from: item.filename, to: name, error: 'File missing on disk' }); continue; }
+      const dir = path.dirname(oldFull);
+      const ext = path.extname(name);
+      const base = name.slice(0, -ext.length);
+      let target = path.join(dir, name);
+      for (let i = 1; (fs.existsSync(target) || claimed.has(target.toLowerCase())) && i <= 100000; i += 1) {
+        target = path.join(dir, `${base}-${i}${ext}`);
+      }
+      const plan = { id, from: item.filename, to: path.basename(target), full: toStoredPath(root, target) };
+      plans.push(plan);
+      if (!dryRun) {
+        try {
+          await fsp.rename(oldFull, target);
+          claimed.add(target.toLowerCase());
+          item.path = toStoredPath(root, target);
+          item.filename = path.basename(target);
+        } catch (error) { plan.error = error.message; }
+      } else {
+        claimed.add(target.toLowerCase());
+      }
+    }
+    if (!dryRun) await saveData();
+    const renamed = plans.filter((p) => !p.error && !p.unchanged).length;
+    const unchanged = plans.filter((p) => p.unchanged).length;
+    const failed = plans.filter((p) => p.error).length;
+    return sendJson(res, 200, { ok: true, dryRun, renamed, unchanged, failed, plans });
+  }
+
   if (pathname === '/api/config' && method === 'PUT') {
     const body = await readJsonBody(req);
     const prevBackend = config.backend;

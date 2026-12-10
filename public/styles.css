@@ -224,6 +224,16 @@ a.btn { color: inherit; text-decoration: none; }
 .checkbox-row { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; margin: 8px 0; }
 .checkbox-row input { accent-color: var(--accent); width: 16px; height: 16px; }
 
+.rename-preview { max-height: 260px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); margin-top: 14px; padding: 6px; }
+.rename-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; padding: 5px 8px; border-radius: 6px; font-family: var(--mono, monospace); }
+.rename-row:nth-child(odd) { background: var(--panel-2); }
+.rename-row .old { color: var(--muted); text-decoration: line-through; }
+.rename-row .arrow { color: var(--muted-2); }
+.rename-row .new { color: var(--accent); word-break: break-all; }
+.rename-row.unchanged { color: var(--muted-2); }
+.rename-row.unchanged span { font-style: italic; }
+.rename-row.err { color: #ff8f8f; }
+
 .rating-input { display: flex; gap: 4px; font-size: 25px; }
 .rating-input button { background: none; border: 0; color: #3b4150; padding: 0 2px; line-height: 1; }
 .rating-input button.on { color: var(--gold); }

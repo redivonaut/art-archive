@@ -216,6 +216,7 @@ function renderBulkBar() {
       ${state.collections.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
     <button class="btn btn-sm" id="bulkAddCollection">Add</button>
     <button class="btn btn-sm" id="bulkFavorite">♥ Favorite</button>
+    <button class="btn btn-sm" id="bulkRename">✎ Rename</button>
     <button class="btn btn-sm btn-danger" id="bulkDelete">Delete</button>
     <button class="btn btn-sm" id="bulkClear">Clear</button>`;
   attachTagAutocomplete($('#bulkTagInput'));
@@ -249,6 +250,7 @@ function renderBulkBar() {
     run({ action: 'addToCollection', value: v });
   });
   $('#bulkFavorite').addEventListener('click', () => run({ action: 'setFavorite', value: true }));
+  $('#bulkRename').addEventListener('click', openRenameModal);
   $('#bulkDelete').addEventListener('click', async () => {
     if (!confirm(`Delete ${state.selection.size} entries from the archive? Files on disk are kept.`)) return;
     for (const id of ids) {
@@ -261,6 +263,67 @@ function renderBulkBar() {
     await load();
   });
   $('#bulkClear').addEventListener('click', () => { state.selection.clear(); render(); });
+}
+
+function openRenameModal() {
+  const ids = [...state.selection];
+  if (!ids.length) { toast('Select items first', 'error'); return; }
+  showModal(`
+    ${modalHead(`Rename ${ids.length} item${ids.length === 1 ? '' : 's'}`)}
+    <div class="modal-body">
+      <div class="field"><label for="renameTemplate">Filename template</label>
+        <input type="text" id="renameTemplate" value="{artist}_{title}.{ext}"></div>
+      <div class="field-hint">Tokens: <code>{artist}</code> <code>{title}</code> <code>{fandom}</code>
+        <code>{name}</code> <code>{filename}</code> <code>{ext}</code> <code>{tag}</code>
+        <code>{tags}</code> <code>{rating}</code> <code>{contentRating}</code> <code>{year}</code>
+        <code>{month}</code> <code>{day}</code> <code>{date}</code> <code>{id}</code>
+        <code>{type}</code>. Files stay in their current folder; name clashes get -1, -2 suffixes.</div>
+      <div class="rename-preview" id="renamePreview"><div class="field-hint">Run a preview first to see what would change.</div></div>
+    </div>
+    <div class="modal-foot"><button class="btn" data-close>Cancel</button>
+      <button class="btn" id="renamePreviewBtn">👁 Preview</button>
+      <button class="btn btn-primary" id="renameApplyBtn" disabled>Rename ${ids.length} item${ids.length === 1 ? '' : 's'}</button></div>`);
+
+  const previewBox = $('#renamePreview');
+  const applyBtn = $('#renameApplyBtn');
+  const runPreview = async (dryRun) => {
+    const button = $('#renamePreviewBtn'); button.disabled = true;
+    previewBox.innerHTML = '<div class="loading" style="padding:26px">Checking…</div>';
+    try {
+      const result = await api('/api/rename', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, template: $('#renameTemplate').value.trim(), dryRun }),
+      });
+      const rows = result.plans.map((p) => p.error
+        ? `<div class="rename-row err">⚠ ${esc(p.from || p.id)} — <em>${esc(p.error)}</em></div>`
+        : p.unchanged
+          ? `<div class="rename-row unchanged">${esc(p.from)} <span>(unchanged)</span></div>`
+          : `<div class="rename-row"><span class="old">${esc(p.from)}</span><span class="arrow">→</span><span class="new">${esc(p.to)}</span></div>`);
+      const changed = result.plans.filter((p) => !p.error && !p.unchanged).length;
+      previewBox.innerHTML = rows.join('') || '<div class="field-hint">Nothing to do.</div>';
+      applyBtn.disabled = dryRun ? !changed : false;
+    } catch (error) {
+      previewBox.innerHTML = `<div class="filter-empty">${esc(error.message)}</div>`;
+    } finally { button.disabled = false; }
+  };
+  $('#renamePreviewBtn').addEventListener('click', () => runPreview(true));
+  $('#renameTemplate').addEventListener('input', () => { applyBtn.disabled = true; });
+  applyBtn.addEventListener('click', async () => {
+    const template = $('#renameTemplate').value.trim();
+    if (!confirm(`Rename ${ids.length} file${ids.length === 1 ? '' : 's'} on disk to match "${template}"?`)) return;
+    applyBtn.disabled = true;
+    try {
+      const result = await api('/api/rename', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids, template, dryRun: false }),
+      });
+      const failedNote = result.failed ? `, ${result.failed} failed` : '';
+      toast(`Renamed ${result.renamed}, unchanged ${result.unchanged}${failedNote}`, result.failed ? 'error' : 'success');
+      closeModal();
+      state.selection.clear();
+      await load();
+    } catch (error) { toast(error.message, 'error'); applyBtn.disabled = false; }
+  });
 }
 
 function renderContent() {
