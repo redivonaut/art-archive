@@ -296,8 +296,10 @@ function thumbHtml(item) {
   if (item.kind === 'video') {
     return `<video src="${esc(url)}#t=0.1" muted preload="metadata" playsinline style="width:100%;height:100%;object-fit:cover"></video>`;
   }
-  return `<img loading="lazy" src="${esc(url)}" alt="${esc(item.title || item.filename)}"
-    onerror="this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=placeholder>▨</div>')">`;
+  /* Cached thumbnail first; if it is not ready (unsupported format, still
+     generating) fall back to the original file, then to a placeholder. */
+  return `<img loading="lazy" src="/thumb/${esc(item.id)}" data-fallback="${esc(url)}" alt="${esc(item.title || item.filename)}"
+    onerror="if(this.dataset.fallback){var u=this.dataset.fallback;this.dataset.fallback='';this.src=u}else{this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=placeholder>▨</div>')}">`;
 }
 
 function renderGrid() {

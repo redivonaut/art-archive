@@ -10,7 +10,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const crypto = require('crypto');
-const { exec } = require('child_process');
+const { exec, spawn } = require('child_process');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -21,6 +21,8 @@ const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_KEEP = 20;
 const BACKUP_MIN_GAP_MS = 60 * 60 * 1000;
 const BACKUP_NAME_RE = /^archive-\d{8}-\d{6}\.json$/;
+const THUMB_DIR = path.join(DATA_DIR, 'thumbs');
+const THUMB_SCRIPT = path.join(ROOT, 'scripts', 'make-thumbs.ps1');
 const CONFIG_FILE = path.join(ROOT, 'config.json');
 const PORT = Number(process.env.PORT || 8787);
 const MAX_UPLOAD = 200 * 1024 * 1024;
@@ -73,6 +75,7 @@ async function writeJson(file, value) {
 async function loadState() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(WIKI_IMAGE_DIR, { recursive: true });
+  await fsp.mkdir(THUMB_DIR, { recursive: true });
   try {
     config = { ...DEFAULT_CONFIG, ...JSON.parse(await fsp.readFile(CONFIG_FILE, 'utf8')) };
   } catch {
@@ -1005,6 +1008,90 @@ function serveMedia(req, res, pathname) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Thumbnails                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Formats GDI+ can decode (PowerShell helper scripts/make-thumbs.ps1).
+   WebP/AVIF and anything else get no thumbnail; the UI falls back to the
+   original file. Videos are skipped entirely. */
+const THUMB_SUPPORTED_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tif', '.tiff']);
+const thumbKnownBad = new Set();
+const thumbGenerating = new Set();
+
+function thumbPathFor(id) {
+  return path.join(THUMB_DIR, `${id}.jpg`);
+}
+
+function spawnThumbBatch(pairs) {
+  return new Promise((resolve) => {
+    if (!pairs.length || !fs.existsSync(THUMB_SCRIPT)) return resolve();
+    let child;
+    try {
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', THUMB_SCRIPT,
+        ...pairs.flatMap((pair) => [pair.src, pair.dst]),
+      ], { stdio: 'ignore', windowsHide: true });
+    } catch { return resolve(); }
+    child.on('error', () => resolve());
+    child.on('close', () => resolve());
+  });
+}
+
+/* Generate thumbnails for freshly imported items in the background so
+   imports stay fast. Until a thumbnail exists, GET /thumb/<id> answers 404
+   and the UI falls back to the original file. */
+function queueThumbs(newItems) {
+  const pending = newItems.filter((item) => item.kind === 'image'
+    && THUMB_SUPPORTED_EXT.has(path.extname(item.filename).toLowerCase())
+    && !fs.existsSync(thumbPathFor(item.id)));
+  if (!pending.length) return;
+  const CHUNK = 12;
+  (async () => {
+    const root = resolveArchiveRoot();
+    for (let i = 0; i < pending.length; i += CHUNK) {
+      const chunk = pending.slice(i, i + CHUNK);
+      await spawnThumbBatch(chunk.map((item) => ({
+        src: fromStoredPath(root, item.path),
+        dst: thumbPathFor(item.id),
+      })));
+    }
+  })().catch(() => {});
+}
+
+async function serveThumb(req, res, id) {
+  const item = items.find((i) => i.id === id);
+  if (!item || item.kind !== 'image') return sendJson(res, 404, { error: 'Not found' });
+  const thumb = thumbPathFor(id);
+  if (!fs.existsSync(thumb)) {
+    const ext = path.extname(item.filename).toLowerCase();
+    if (!THUMB_SUPPORTED_EXT.has(ext) || thumbKnownBad.has(id)) {
+      return sendJson(res, 404, { error: 'No thumbnail' });
+    }
+    if (!thumbGenerating.has(id)) {
+      let src;
+      try { src = fromStoredPath(resolveArchiveRoot(), item.path); }
+      catch { return sendJson(res, 404, { error: 'Not found' }); }
+      thumbGenerating.add(id);
+      try {
+        await spawnThumbBatch([{ src, dst: thumb }]);
+      } finally { thumbGenerating.delete(id); }
+    }
+    if (!fs.existsSync(thumb)) {
+      thumbKnownBad.add(id);
+      return sendJson(res, 404, { error: 'No thumbnail' });
+    }
+  }
+  const stat = await fsp.stat(thumb).catch(() => null);
+  if (!stat || !stat.isFile()) return sendJson(res, 404, { error: 'Not found' });
+  res.writeHead(200, {
+    'Content-Type': 'image/jpeg', 'Content-Length': stat.size,
+    'Cache-Control': 'no-cache',
+  });
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(thumb).pipe(res);
+}
+
+/* ------------------------------------------------------------------ */
 /* API                                                                 */
 /* ------------------------------------------------------------------ */
 
@@ -1041,6 +1128,7 @@ async function handleApi(req, res, parsed) {
     items.unshift(item);
     ensureWikiForItem(meta);
     await saveData();
+    queueThumbs([item]);
     return sendJson(res, 200, { ok: true, item, duplicate: false });
   }
 
@@ -1089,6 +1177,7 @@ async function handleApi(req, res, parsed) {
       } catch (error) { errors.push({ file, error: error.message }); }
     }
     if (imported.length) await saveData();
+    queueThumbs(imported);
     return sendJson(res, 200, { ok: true, imported: imported.length, skipped, duplicates, errors });
   }
 
@@ -1151,6 +1240,7 @@ async function handleApi(req, res, parsed) {
       } catch (error) { errors.push({ url: image.url, error: error.message }); }
     }
     if (imported.length) await saveData();
+    queueThumbs(imported);
     return sendJson(res, 200, {
       ok: true, imported: imported.length, duplicates, errors,
       items: imported, sourceUrl: info.sourceUrl, handle: info.handle,
@@ -1358,10 +1448,13 @@ async function handleApi(req, res, parsed) {
     }
     if (method === 'DELETE') {
       const body = await readJsonBody(req).catch(() => ({}));
+      const item = items[index];
       if (body.deleteFile === true) {
-        const full = fromStoredPath(resolveArchiveRoot(), items[index].path);
+        const full = fromStoredPath(resolveArchiveRoot(), item.path);
         await fsp.unlink(full).catch(() => {});
       }
+      await fsp.unlink(thumbPathFor(item.id)).catch(() => {});
+      thumbKnownBad.delete(item.id);
       items.splice(index, 1);
       await saveData();
       return sendJson(res, 200, { ok: true });
@@ -1465,6 +1558,8 @@ const server = http.createServer(async (req, res) => {
       if (configDirty) { await saveConfig(); configDirty = false; }
       return result;
     }
+    const thumbMatch = parsed.pathname.match(/^\/thumb\/([^/]+)$/);
+    if (thumbMatch) return serveThumb(req, res, thumbMatch[1]);
     if (parsed.pathname.startsWith('/media/')) return serveMedia(req, res, parsed.pathname);
     return serveStatic(req, res, parsed.pathname);
   } catch (error) {
