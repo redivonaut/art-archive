@@ -117,6 +117,7 @@ async function load() {
     state.stats = data.stats;
     state.collections = data.collections;
     state.wiki = data.wiki || [];
+    state.sqliteAvailable = data.sqliteAvailable !== false;
     render();
   } catch (error) {
     $('#content').innerHTML = `<div class="empty-state"><div class="empty-icon">⚠</div><h2>Could not load the archive</h2><p>${esc(error.message)}</p></div>`;
@@ -1231,6 +1232,7 @@ function openSearchHelp() {
 
 function openSettingsModal() {
   const c = state.config;
+  const sqliteOk = state.sqliteAvailable !== false;
   showModal(`
     ${modalHead('Settings')}
     <div class="modal-body">
@@ -1251,6 +1253,12 @@ function openSettingsModal() {
           <option value="skip" ${c.duplicateHandling !== 'rename' ? 'selected' : ''}>Skip exact duplicates</option>
           <option value="rename" ${c.duplicateHandling === 'rename' ? 'selected' : ''}>Keep both (rename)</option></select></div>
       </div>
+      <div class="field"><label for="sBackend">Storage backend</label>
+        <select id="sBackend">
+          <option value="json" ${c.backend !== 'sqlite' ? 'selected' : ''}>JSON file — data/archive.json</option>
+          <option value="sqlite" ${c.backend === 'sqlite' ? 'selected' : ''}${sqliteOk ? '' : ' disabled'}>SQLite database — data/archive.db${sqliteOk ? '' : ' (needs Node 22.5+)'}</option>
+        </select>
+        <div class="field-hint">Switching copies all current data to the new store. Automatic backups stay JSON either way.</div></div>
       <div class="field"><label for="sSources">Source folders <span style="text-transform:none;font-weight:400">(one per line, reference only)</span></label>
         <textarea id="sSources">${esc((c.sourceFolders || []).join('\n'))}</textarea></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:16px;margin-top:8px">
@@ -1281,6 +1289,7 @@ function openSettingsModal() {
           archiveRoot: $('#sRoot').value.trim(), organizeTemplate: $('#sTemplate').value.trim(),
           defaultFandom: $('#sFandom').value.trim(), defaultArtist: $('#sArtist').value.trim(),
           defaultContentRating: $('#sRatingDefault').value, duplicateHandling: $('#sDuplicates').value,
+          backend: $('#sBackend').value,
           sourceFolders: $('#sSources').value.split('\n').map((s) => s.trim()).filter(Boolean),
         }),
       });

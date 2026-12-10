@@ -16,6 +16,7 @@ const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = path.join(ROOT, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'archive.json');
+const DB_FILE = path.join(DATA_DIR, 'archive.db');
 const WIKI_IMAGE_DIR = path.join(DATA_DIR, 'wiki-images');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const BACKUP_KEEP = 20;
@@ -34,6 +35,7 @@ const DEFAULT_CONFIG = {
   defaultArtist: 'Unknown',
   sourceFolders: [],
   duplicateHandling: 'skip',
+  backend: 'json',
   tagCategories: {},
   defaultContentRating: 'safe',
 };
@@ -60,6 +62,12 @@ let collections = [];
 let wiki = [];
 let configDirty = false;
 
+/* Optional SQLite backend (node:sqlite, Node 22.5+). When unavailable the
+   server silently stays on the JSON file. */
+let DatabaseSync = null;
+try { ({ DatabaseSync } = require('node:sqlite')); } catch { DatabaseSync = null; }
+let db = null;
+
 const WIKI_TYPES = new Set(['artist', 'copyright', 'character', 'general']);
 
 /* ------------------------------------------------------------------ */
@@ -72,6 +80,67 @@ async function writeJson(file, value) {
   await fsp.rename(tmp, file);
 }
 
+/* SQLite store: each record is stored as a JSON blob in a row keyed by id,
+   so adding metadata fields later never requires a schema migration. All
+   writes happen inside one transaction so the file is never half-written. */
+function openDatabase() {
+  if (!db) db = new DatabaseSync(DB_FILE);
+  db.exec(`CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS collections (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+           CREATE TABLE IF NOT EXISTS wiki (id TEXT PRIMARY KEY, data TEXT NOT NULL);`);
+  return db;
+}
+
+function sqliteReadAll() {
+  openDatabase();
+  items = db.prepare('SELECT data FROM items').all().map((row) => JSON.parse(row.data));
+  collections = db.prepare('SELECT data FROM collections').all().map((row) => JSON.parse(row.data));
+  wiki = db.prepare('SELECT data FROM wiki').all().map((row) => JSON.parse(row.data));
+}
+
+function sqliteWriteAll() {
+  openDatabase();
+  db.exec('BEGIN');
+  try {
+    db.exec('DELETE FROM items');
+    db.exec('DELETE FROM collections');
+    db.exec('DELETE FROM wiki');
+    const insItem = db.prepare('INSERT INTO items (id, data) VALUES (?, ?)');
+    const insCol = db.prepare('INSERT INTO collections (id, data) VALUES (?, ?)');
+    const insWiki = db.prepare('INSERT INTO wiki (id, data) VALUES (?, ?)');
+    for (const item of items) {
+      if (!item.id) item.id = crypto.randomUUID();
+      insItem.run(item.id, JSON.stringify(item));
+    }
+    for (const col of collections) {
+      if (!col.id) col.id = crypto.randomUUID();
+      insCol.run(col.id, JSON.stringify(col));
+    }
+    for (const page of wiki) {
+      if (!page.id) page.id = crypto.randomUUID();
+      insWiki.run(page.id, JSON.stringify(page));
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* nothing committed */ }
+    throw error;
+  }
+}
+
+function adoptRawState(raw) {
+  if (Array.isArray(raw)) { items = raw; collections = []; wiki = []; }
+  else if (raw && typeof raw === 'object') {
+    items = Array.isArray(raw.items) ? raw.items : [];
+    collections = Array.isArray(raw.collections) ? raw.collections : [];
+    wiki = Array.isArray(raw.wiki) ? raw.wiki : [];
+  } else { items = []; collections = []; wiki = []; }
+}
+
+async function readJsonFile(file) {
+  try { return JSON.parse(await fsp.readFile(file, 'utf8')); }
+  catch { return null; }
+}
+
 async function loadState() {
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(WIKI_IMAGE_DIR, { recursive: true });
@@ -82,23 +151,36 @@ async function loadState() {
     config = { ...DEFAULT_CONFIG };
     await writeJson(CONFIG_FILE, config);
   }
-  try {
-    const raw = JSON.parse(await fsp.readFile(DATA_FILE, 'utf8'));
-    if (Array.isArray(raw)) { items = raw; collections = []; wiki = []; }
-    else {
-      items = Array.isArray(raw.items) ? raw.items : [];
-      collections = Array.isArray(raw.collections) ? raw.collections : [];
-      wiki = Array.isArray(raw.wiki) ? raw.wiki : [];
+  const useSqlite = config.backend === 'sqlite' && DatabaseSync;
+  if (useSqlite) {
+    openDatabase();
+    sqliteReadAll();
+    if (!items.length && !collections.length && !wiki.length) {
+      // Empty database: migrate the JSON file across on first run.
+      const raw = await readJsonFile(DATA_FILE);
+      if (raw) {
+        adoptRawState(raw);
+        sqliteWriteAll();
+      }
     }
-  } catch {
-    items = []; collections = []; wiki = [];
+  } else {
+    adoptRawState(await readJsonFile(DATA_FILE));
+    if (!items.length && !collections.length && !wiki.length && DatabaseSync) {
+      // No JSON data but a SQLite database exists: migrate back.
+      openDatabase();
+      sqliteReadAll();
+      if (items.length || collections.length || wiki.length) {
+        await writeJson(DATA_FILE, { items, collections, wiki });
+      }
+    }
   }
   await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
 }
 
 const saveData = async () => {
   await rotateBackup();
-  await writeJson(DATA_FILE, { items, collections, wiki });
+  if (config.backend === 'sqlite' && DatabaseSync) sqliteWriteAll();
+  else await writeJson(DATA_FILE, { items, collections, wiki });
   if (configDirty) { await saveConfig(); configDirty = false; }
 };
 const saveConfig = () => writeJson(CONFIG_FILE, config);
@@ -116,16 +198,17 @@ function parseBackupStamp(name) {
 }
 
 /**
- * Keep up to BACKUP_KEEP timestamped copies of archive.json (at most one
- * new copy per hour, so bulk editing does not flood the disk). Copies are
- * taken *before* each save, so they always hold the previous state.
- * The age of the newest backup is read from its filename stamp, not its
- * mtime (copyFile on Windows preserves the source's mtime).
+ * Keep up to BACKUP_KEEP timestamped JSON snapshots of the archive data
+ * (at most one new snapshot per hour, so bulk editing does not flood the
+ * disk). Snapshots are taken *before* each save, so they always hold the
+ * previous state. They are written from memory rather than copied from
+ * disk, so backups work the same on either storage backend (and on a
+ * fresh install with no archive.json yet). The age of the newest backup
+ * is read from its filename stamp, not its mtime.
  * Failures here must never break a save.
  */
 async function rotateBackup() {
   try {
-    if (!fs.existsSync(DATA_FILE)) return;
     await fsp.mkdir(BACKUP_DIR, { recursive: true });
     const listBackups = async () => (await fsp.readdir(BACKUP_DIR))
       .filter((f) => BACKUP_NAME_RE.test(f))
@@ -136,7 +219,7 @@ async function rotateBackup() {
       const latestTime = parseBackupStamp(latest);
       if (latestTime && Date.now() - latestTime.getTime() < BACKUP_MIN_GAP_MS) return;
     }
-    await fsp.copyFile(DATA_FILE, path.join(BACKUP_DIR, `archive-${fileStamp()}.json`));
+    await writeJson(path.join(BACKUP_DIR, `archive-${fileStamp()}.json`), { items, collections, wiki });
     const all = await listBackups();
     for (const stale of all.slice(0, Math.max(0, all.length - BACKUP_KEEP))) {
       await fsp.unlink(path.join(BACKUP_DIR, stale)).catch(() => {});
@@ -1102,7 +1185,7 @@ async function handleApi(req, res, parsed) {
   if (pathname === '/api/state' && method === 'GET') {
     return sendJson(res, 200, {
       config, items: filterItems(parsed.searchParams), stats: statsFrom(), collections,
-      wiki: wikiWithCounts(),
+      wiki: wikiWithCounts(), sqliteAvailable: Boolean(DatabaseSync),
     });
   }
 
@@ -1494,6 +1577,7 @@ async function handleApi(req, res, parsed) {
 
   if (pathname === '/api/config' && method === 'PUT') {
     const body = await readJsonBody(req);
+    const prevBackend = config.backend;
     config = { ...config, ...body };
     config.archiveRoot = String(config.archiveRoot || 'archive');
     config.organizeTemplate = String(config.organizeTemplate || DEFAULT_CONFIG.organizeTemplate);
@@ -1502,14 +1586,35 @@ async function handleApi(req, res, parsed) {
     config.tagCategories = config.tagCategories && typeof config.tagCategories === 'object' ? config.tagCategories : {};
     if (!Array.isArray(config.sourceFolders)) config.sourceFolders = [];
     if (!CONTENT_RATINGS.has(config.defaultContentRating)) config.defaultContentRating = 'safe';
+    if (config.backend !== 'json' && config.backend !== 'sqlite') config.backend = 'json';
+    if (config.backend === 'sqlite' && !DatabaseSync) {
+      return sendJson(res, 400, { error: 'SQLite backend needs Node.js 22.5 or newer' });
+    }
+    if (config.backend !== prevBackend) {
+      // Move all current data into the newly selected store so nothing is lost.
+      if (config.backend === 'sqlite') {
+        openDatabase();
+        sqliteWriteAll();
+      } else {
+        if (db) { try { db.close(); } catch { /* ignore */ } db = null; }
+        await writeJson(DATA_FILE, { items, collections, wiki });
+      }
+    }
     await fsp.mkdir(resolveArchiveRoot(), { recursive: true });
     await saveConfig();
     return sendJson(res, 200, { ok: true, config });
   }
 
   if (pathname === '/api/backup' && method === 'GET') {
-    if (!fs.existsSync(DATA_FILE)) return sendJson(res, 404, { error: 'No data file yet' });
-    return sendDownload(res, DATA_FILE, `archive-backup-${fileStamp()}.json`);
+    // Built from memory so downloads work on either storage backend.
+    const payload = JSON.stringify({ items, collections, wiki }, null, 2);
+    res.writeHead(200, {
+      'Content-Type': 'application/octet-stream',
+      'Content-Disposition': `attachment; filename="archive-backup-${fileStamp()}.json"`,
+      'Content-Length': Buffer.byteLength(payload),
+      'Cache-Control': 'no-store',
+    });
+    return res.end(payload);
   }
 
   if (pathname === '/api/backups' && method === 'GET') {
