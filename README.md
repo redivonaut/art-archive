@@ -5,12 +5,13 @@ Danbooru's metadata model, but single-user, offline, and with real folder organi
 
 ## Run it
 
-- Double-click **`start.bat`**, or
-- Run `node server.js` and open <http://localhost:8787>
+- Build once with `cargo build --release`, then double-click **`start.bat`** — or
+  run **`art-archive.exe`** (in `target\release\`) and open <http://localhost:8787>
 
-No installs, no dependencies, no account. Everything stays on your machine — only the
-optional **Link** import and SauceNAO reverse-image search use the internet, and video
-thumbnails use **ffmpeg** if you have it installed.
+The server is a single self-contained binary: no runtime installs, no account.
+Everything stays on your machine — only the optional **Link** import and SauceNAO
+reverse-image search use the internet, and video thumbnails use **ffmpeg** if you
+have it installed.
 
 ## How it works
 
@@ -18,7 +19,7 @@ thumbnails use **ffmpeg** if you have it installed.
   `archive/<series>/<artist>/<filename>`
 - Metadata (tags, notes, ratings, collections, wiki pages, file locations) lives in
   `data/archive.json` — or an optional SQLite database `data/archive.db`
-  (Settings → Storage backend, needs Node 22.5+).
+  (Settings → Storage backend; bundled, no extra setup).
 - Caches and safety data also live under `data/`: thumbnails (`data/thumbs`),
   duplicate fingerprints (`data/phash`) and automatic backups (`data/backups`).
 - Settings live in `config.json`.
@@ -122,11 +123,10 @@ as you type.
 
 ## Thumbnails & video previews
 
-- Image thumbnails are generated automatically with Windows' built-in GDI+
-  (via `scripts/make-thumbs.ps1` — no installs) and cached in `data/thumbs`. They're
-  created right after import (or on first request) and served from `/thumb/<id>`.
-  Formats GDI+ can't decode (e.g. WebP, AVIF) get no thumbnail — the grid then falls
-  back to the original file.
+- Image thumbnails are generated automatically by the app and cached in
+  `data/thumbs`. They're created right after import (or on first request) and
+  served from `/thumb/<id>`. Formats the app can't decode (e.g. WebP, AVIF) get
+  no thumbnail — the grid then falls back to the original file.
 - Videos get thumbnails too **when ffmpeg is on your PATH**. The app detects ffmpeg at
   startup and extracts a frame right after import (or on first request). Without
   ffmpeg, videos keep a placeholder icon in the grid — playback in the details panel
@@ -139,7 +139,7 @@ Open **⧉ Duplicates** in the sidebar to find:
 
 - **Exact duplicates** — identical files, matched by SHA-256 hash.
 - **Near duplicates** — visually similar images (re-encodes, resizes, small crops),
-  matched with a 64-bit perceptual dHash fingerprint (`scripts/make-phash.ps1`);
+  matched with a 64-bit perceptual dHash fingerprint computed by the app;
   images within 8 bits of Hamming distance are grouped together.
 
 **Fingerprint missing images** scans items that don't have a fingerprint yet. Import-time
@@ -201,7 +201,7 @@ In **Settings** you can change:
   `{name}`, `{ext}`, `{filename}`, `{year}`, `{date}`, `{type}`, `{contentRating}`
 - Default series / artist / content rating
 - Duplicate handling (skip or keep both)
-- Storage backend — JSON file or SQLite database (Node 22.5+)
+- Storage backend — JSON file or SQLite database (bundled)
 - SauceNAO API key (optional, for "Find source")
 
 ## Data safety
@@ -215,4 +215,5 @@ In **Settings** you can change:
 
 ## Port
 
-Default port is 8787. Override with `PORT=9000 node server.js`.
+Default port is 8787. Override with the `PORT` environment variable
+(e.g. `set PORT=9000` before running `art-archive.exe`).

@@ -1,0 +1,25 @@
+[package]
+name = "art-archive"
+version = "1.0.0"
+edition = "2021"
+description = "Local fan-art archive dashboard - Rust rewrite of the zero-dependency Node server"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time", "net"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff"] }
+reqwest = { version = "0.13", features = ["json"] }
+url = "2"
+http-body = "1"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+
+[profile.release]
+opt-level = 2
+lto = false

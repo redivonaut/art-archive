@@ -2,9 +2,8 @@
 config.json
 data/
 archive/
-
-# Dependencies (none currently, but keep it safe)
-node_modules/
+/target/
+/art-archive.exe
 
 # OS / editor junk
 Thumbs.db
